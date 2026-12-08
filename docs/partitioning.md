@@ -116,7 +116,7 @@ join, use it only when every scanned file is in a spec with those fields.
 
 ## Inspecting a table
 
-`embrasure-flow layout` shows the default spec, the number of partitions, the
+`contrast-flow layout` shows the default spec, the number of partitions, the
 most files outside L0 in one partition and the bytes still in an earlier
 spec:
 
