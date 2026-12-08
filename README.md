@@ -31,7 +31,7 @@
   it's useful to you, star the repo so more people find it. We post what we're
   working on at <a href="https://contrastdb.com">contrastdb.com</a>, on
   <a href="https://x.com/contrastdata">X</a> and on
-  <a href="https://www.linkedin.com/company/embrasure/">LinkedIn</a>.
+  <a href="https://www.linkedin.com/company/contrastdata">LinkedIn</a>.
 </sub></p>
 
 Flow copies existing PostgreSQL rows, then continuously replicates inserts,
