@@ -97,7 +97,7 @@ pub struct Source {
     #[serde(default)]
     pub journal_durability: JournalDurability,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
     /// Explicit selection freezes configured columns; all_current allows safe nullable additions.

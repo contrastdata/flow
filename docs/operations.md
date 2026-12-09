@@ -159,17 +159,28 @@ incarnation catches up.
 
 ## Add or remove tables
 
-To add a PostgreSQL table to a running source, without recopying the others
-or a new slot:
+Tables can be added to and removed from a running source without a restart,
+a new slot, or recopying the other tables. Edit the `[[tables]]` blocks, then
+send the daemon `SIGHUP` (`kill -HUP <pid>`); restarting it with `run`
+applies the same change. Flow logs `configuration_reloaded`, and capture
+reconnects on the same slot with the new table set while other tables keep
+publishing.
+
+A reload applies only `[[tables]]` changes. One that changes another setting,
+changes a kept table's settings, repeats a target, or fails validation is
+refused (`table_reload_refused`) and the running tables are unchanged; fix
+the file and signal again, or restart to apply other settings.
+
+To add a PostgreSQL table:
 
 1. Add the table to the publication as configured (all columns, no row
    filter), unless the publication already includes it, as `FOR ALL TABLES`
    does: `ALTER PUBLICATION flow_pub ADD TABLE public.invoices;`.
 2. Add its `[[tables]]` block (`discover` generates one), in any position.
-3. Restart the daemon with `run`.
+3. Send `SIGHUP`.
 
-On start, Flow records the table, creates its empty target, and copies it
-beside capture: it takes a temporary slot's snapshot, copies the table in page
+Flow records the table, creates its empty target, and copies it beside
+capture: it takes a temporary slot's snapshot, copies the table in page
 ranges as the initial copy does, and publishes the base at the snapshot's cut
 (`table_added`, `table_copy_started`, `table_copy_completed`). Its changes
 before the cut are in the base; those after it are journaled from the running
@@ -188,9 +199,24 @@ The table must not already be another configured table's source, and its
 target must be absent or empty. A table added before the initial copy of the
 source completes is refused; finish `init` with the original tables first.
 
-To remove a table, resynchronize with the new table set. Until then, keep the
-removed table in the publication: removing a configured table from the
-publication blocks that table (`publication_changed`).
+To remove a table:
+
+1. Delete its `[[tables]]` block.
+2. Send `SIGHUP`, and wait for `table_removed`.
+3. Optionally remove it from the publication:
+   `ALTER PUBLICATION flow_pub DROP TABLE public.invoices;`.
+
+Capture stops decoding the table (`table_removing`). Its changes that were
+not yet published are settled without publication, so it releases the source
+acknowledgement; once its in-flight work finishes, Flow retires it
+(`table_removed`) and drops it from `status`. The target keeps the rows it
+last published and is not dropped; drop it through the catalog when readers
+no longer need it. A table removed while the daemon is stopped retires on the
+next start. Removing a configured table from the publication before it is
+retired blocks that table (`publication_changed`).
+
+A removed table cannot be added back to the same source, since its row index
+still describes the old target; resynchronize to bring it back.
 
 ## Planned source maintenance
 

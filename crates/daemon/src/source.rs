@@ -196,6 +196,18 @@ pub(crate) struct CaptureProgress {
     pub error: Option<String>,
     /// `error` is a definite publication contract violation.
     pub publication_changed: bool,
+    /// The [`CaptureTables::revision`] the current replication session decodes.
+    pub tables_revision: u64,
+}
+
+/// The tables capture journals. A new revision reconnects capture from its
+/// durable journal position: a new replication session sends every relation's
+/// metadata again, including tables an earlier session filtered out.
+#[derive(Clone)]
+pub(crate) struct CaptureTables {
+    pub revision: u64,
+    pub config: Config,
+    pub schemas: Vec<TableSchema>,
 }
 
 impl CaptureProgress {
@@ -212,21 +224,43 @@ impl CaptureProgress {
 }
 
 pub(crate) async fn capture_loop(
-    config: Config,
-    schemas: Vec<TableSchema>,
+    mut tables: watch::Receiver<CaptureTables>,
     store: StateStore,
     mut journal: Journal,
     send: watch::Sender<CaptureProgress>,
     mut ack: watch::Receiver<Acknowledgement>,
 ) -> Result<()> {
     let capture = async {
+        let CaptureTables {
+            mut revision,
+            mut config,
+            mut schemas,
+        } = tables.borrow_and_update().clone();
         let mut registry =
-            SchemaRegistry::new(store, SourceId(config.source.id.clone()), &schemas)?;
+            SchemaRegistry::new(store.clone(), SourceId(config.source.id.clone()), &schemas)?;
+        let mut tables_open = true;
         let mut delay = Duration::from_millis(250);
         let mut stall = ReconnectStall::default();
         let mut journal_drained_at = None;
         metrics::gauge!("flow_capture_journal_full").set(0.0);
         loop {
+            if tables.borrow().revision != revision {
+                CaptureTables {
+                    revision,
+                    config,
+                    schemas,
+                } = tables.borrow_and_update().clone();
+                registry = SchemaRegistry::new(
+                    store.clone(),
+                    SourceId(config.source.id.clone()),
+                    &schemas,
+                )?;
+                tracing::info!(
+                    revision,
+                    tables = schemas.len(),
+                    "capture reconnecting with changed tables"
+                );
+            }
             // Progress admitted on one connection is never replayed to another.
             let mut gate = crate::durability::AckGate::default();
             let connected = tokio::select! {
@@ -279,6 +313,9 @@ pub(crate) async fn capture_loop(
             let (mut source, sql, sql_connection, effective_schemas) = match started {
                 Ok(source) => {
                     stall.connected();
+                    send.send_if_modified(|progress| {
+                        std::mem::replace(&mut progress.tables_revision, revision) != revision
+                    });
                     source
                 }
                 Err(error) if retryable_connection(&error) || lock_busy(&error) => {
@@ -331,6 +368,13 @@ pub(crate) async fn capture_loop(
                 tokio::select! {
                     biased;
                     _ = send.closed() => return Ok(()),
+                    changed = tables.changed(), if tables_open => {
+                        if changed.is_ok() {
+                            flush_capture(&mut assembler, &mut journal, &send)?;
+                            break;
+                        }
+                        tables_open = false;
+                    }
                     _ = tokio::time::sleep_until(group_deadline.unwrap_or_else(tokio::time::Instant::now)), if group_deadline.is_some() => {
                         flush_capture(&mut assembler, &mut journal, &send)?;
                         group_deadline = None;
@@ -622,6 +666,9 @@ pub(crate) async fn capture_loop(
                 }
                 continue;
             }
+            if tables.borrow().revision != revision {
+                continue;
+            }
             tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = send.closed() => return Ok(()) }
         }
     };
@@ -633,10 +680,10 @@ pub(crate) async fn capture_loop(
     };
     if let Err(error) = result {
         crate::exit::remember_capture_stop(&error);
-        send.send_replace(CaptureProgress {
-            durable_lsn: journal.durable_lsn(),
-            error: Some(format!("{error:#}")),
-            publication_changed: error.is::<PublicationChanged>(),
+        send.send_modify(|progress| {
+            progress.durable_lsn = journal.durable_lsn();
+            progress.error = Some(format!("{error:#}"));
+            progress.publication_changed = error.is::<PublicationChanged>();
         });
     }
     Ok(())
@@ -793,11 +840,7 @@ fn flush_capture(
     for transaction in transactions {
         record_journaled(&transaction);
     }
-    send.send_replace(CaptureProgress {
-        durable_lsn: journal.durable_lsn(),
-        error: None,
-        publication_changed: false,
-    });
+    send.send_modify(|progress| progress.durable_lsn = journal.durable_lsn());
     Ok(())
 }
 
@@ -1780,6 +1823,7 @@ mod tests {
             durable_lsn: durable,
             error: None,
             publication_changed: false,
+            tables_revision: 0,
         });
         let waiting = tokio::spawn(async move {
             let drained =
@@ -1838,6 +1882,7 @@ mod tests {
             durable_lsn: durable,
             error: None,
             publication_changed: false,
+            tables_revision: 0,
         });
         // Retry once from the drained journal; the same failure again is fatal.
         let mut drained_at = None;
@@ -1887,6 +1932,7 @@ mod tests {
             durable_lsn: durable,
             error: None,
             publication_changed: false,
+            tables_revision: 0,
         });
         let free = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(99));
         let probe_free = free.clone();
@@ -1935,6 +1981,7 @@ mod tests {
             durable_lsn: journal.durable_lsn(),
             error: None,
             publication_changed: false,
+            tables_revision: 0,
         });
         drop(progress);
         let low = |_: &std::path::Path| Ok(0);
@@ -1964,6 +2011,7 @@ mod tests {
             durable_lsn: journal.durable_lsn(),
             error: None,
             publication_changed: false,
+            tables_revision: 0,
         });
         drop(progress);
         assert!(
@@ -2219,6 +2267,7 @@ mod tests {
             durable_lsn: PgLsn(0),
             error: Some("source disconnected".into()),
             publication_changed: false,
+            tables_revision: 0,
         };
         let failure = progress.failure().unwrap();
         assert!(!failure.is::<PublicationChanged>());

@@ -566,6 +566,57 @@ fn now_ms() -> Result<u64> {
     )?)
 }
 
+/// The table list of the configuration at `path`, read again on each SIGHUP.
+/// Only `[[tables]]` changes apply without a restart; a reload that changes
+/// any other setting, or fails validation, is logged and ignored.
+pub(crate) fn table_reloads(
+    path: &Path,
+    config: &Config,
+) -> Result<tokio::sync::watch::Receiver<Vec<crate::config::Table>>> {
+    let (send, receive) = tokio::sync::watch::channel(config.tables.clone());
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        // Read only after Config::load accepted the file: its errors never
+        // echo the file's contents, which can hold secrets.
+        fn settings(path: &Path) -> Result<toml::Table> {
+            let mut settings: toml::Table = toml::from_str(&std::fs::read_to_string(path)?)?;
+            settings.remove("tables");
+            Ok(settings)
+        }
+        let baseline = settings(path)?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        let path = path.to_owned();
+        tokio::spawn(async move {
+            while hangup.recv().await.is_some() {
+                let reloaded = Config::load(&path).and_then(|config| {
+                    anyhow::ensure!(
+                        settings(&path)? == baseline,
+                        "settings outside [[tables]] changed; restart to apply them"
+                    );
+                    Ok(config)
+                });
+                match reloaded {
+                    Ok(config) => {
+                        tracing::info!(
+                            event = "configuration_reloaded",
+                            tables = config.tables.len(),
+                            "applying the reloaded table list"
+                        );
+                        send.send_replace(config.tables);
+                    }
+                    Err(error) => tracing::error!(event = "table_reload_refused",
+                        error = %format!("{error:#}"),
+                        "configuration reload refused; the running tables are unchanged"),
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    drop(send);
+    Ok(receive)
+}
+
 pub(crate) async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {

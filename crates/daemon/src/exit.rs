@@ -176,6 +176,7 @@ mod tests {
             durable_lsn: flow_model::PgLsn(0),
             error: Some("contract violated".into()),
             publication_changed: true,
+            tables_revision: 0,
         }
         .failure()
         .unwrap()

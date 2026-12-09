@@ -86,6 +86,10 @@ impl Observation {
                 )
             })
             .collect();
+        // A retired table's progress leaves the status with it.
+        let sources = &self.table_sources;
+        self.table_progress
+            .retain(|progress| sources.contains_key(&progress.table_id));
     }
 
     pub(crate) fn record_source_health(&mut self, health: impl Into<SourceHealthStatus>) {
@@ -132,7 +136,12 @@ impl Observation {
                 Err(index) => self.table_progress.insert(index, progress),
             }
         }
-        self.blocked_tables = blocked.records().cloned().collect();
+        // A removed table is not failing; it leaves once retired.
+        self.blocked_tables = blocked
+            .records()
+            .filter(|record| record.error_code != crate::runtime::blocked::TABLE_REMOVED)
+            .cloned()
+            .collect();
         Ok(())
     }
 

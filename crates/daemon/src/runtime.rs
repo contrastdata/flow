@@ -7,7 +7,7 @@ mod prefold;
 mod table;
 
 use self::{
-    blocked::{BlockedTable, BlockedTables, PUBLICATION_CHANGED},
+    blocked::{BlockedTable, BlockedTables, PUBLICATION_CHANGED, TABLE_REMOVED},
     health::{HealthCheckResult, check_health, observe_health, record_publication_changed},
     pending::{EPOCH_MAX_BYTES, EPOCH_MUTATION_TRIGGER, PendingWork, schedule_transactions},
     prefold::Prefolds,
@@ -56,10 +56,22 @@ pub fn status(config: Config) -> Result<bool> {
     Ok(status.ready())
 }
 
+#[cfg(test)]
 pub async fn run(config: Config, compaction: bool) -> Result<()> {
+    let (_reload, reloads) = watch::channel(config.tables.clone());
+    run_with_reloads(config, compaction, reloads).await
+}
+
+/// [`run`], also applying each table list `reloads` publishes: added tables
+/// are copied beside capture and removed ones retired, without a restart.
+pub async fn run_with_reloads(
+    config: Config,
+    compaction: bool,
+    reloads: watch::Receiver<Vec<crate::config::Table>>,
+) -> Result<()> {
     let state_dir = config.state_dir.clone();
     let witness = crate::generation::ShutdownWitness::default();
-    let result = run_service(config, compaction, &witness).await;
+    let result = run_service(config, compaction, reloads, &witness).await;
     witness.finish(&state_dir, &result);
     result
 }
@@ -67,6 +79,7 @@ pub async fn run(config: Config, compaction: bool) -> Result<()> {
 async fn run_service(
     config: Config,
     compaction: bool,
+    reloads: watch::Receiver<Vec<crate::config::Table>>,
     witness: &crate::generation::ShutdownWitness,
 ) -> Result<()> {
     let mut observation = crate::observation::Observation::install()?;
@@ -81,8 +94,8 @@ async fn run_service(
     let mut boot = bootstrap(&control, &config)?;
     let mut config = config;
     // The bootstrap's tables first, in its order; added tables follow and are
-    // registered and copied below, beside capture.
-    let recorded = crate::bootstrap::order_tables(&mut config, &boot)?;
+    // registered and copied below, beside capture. Removed tables retire below.
+    let (recorded, removed) = crate::bootstrap::order_tables(&mut config, &mut boot)?;
     crate::bootstrap::validate_identity(&config, &boot)?;
     for (index, configured) in config.tables.iter().enumerate().take(recorded) {
         ensure!(
@@ -192,6 +205,7 @@ async fn run_service(
             crate::bootstrap::resume(&config, store.clone(), catalog.clone(), &mut boot).await;
         crate::lifecycle::record_publication_changed(&config, resumed)?;
     }
+    retire_removed(&config, &store, catalog.clone(), &mut boot, removed).await?;
     if boot.schemas.len() < config.tables.len() {
         let recorded = boot.schemas.len();
         crate::bootstrap::register_additions(
@@ -322,18 +336,21 @@ async fn run_service(
         durable_lsn: journal.durable_lsn(),
         error: None,
         publication_changed: false,
+        tables_revision: 0,
     });
     let (ack_send, ack_receive) = watch::channel(feedback(&ledger));
-    let capture_config = config.clone();
-    let capture_schemas = boot.schemas.clone();
+    let (capture_tables, capture_receive) = watch::channel(crate::source::CaptureTables {
+        revision: 0,
+        config: config.clone(),
+        schemas: boot.schemas.clone(),
+    });
     let capture_store = store.clone();
     let capture = tokio::task::spawn_blocking(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(capture_loop(
-                capture_config,
-                capture_schemas,
+                capture_receive,
                 capture_store,
                 journal,
                 events,
@@ -343,34 +360,20 @@ async fn run_service(
     // Workers and health checks share the immutable admission configuration.
     // Evolving source schemas are read from the durable schema registry.
     let config = Arc::new(config);
-    let copies = TableCopies::start(
-        config.clone(),
-        store.clone(),
-        catalog.clone(),
-        &boot,
-        copying,
-    );
+    let mut copies = TableCopies::start(store.clone(), catalog.clone());
+    copies.exclude(copying.iter().copied());
+    copies.copy(&config, &boot, &copying)?;
     let publishing = PublishRuntime {
         copies,
+        capture_tables,
+        reloads,
         work: TableWork {
             config: config.clone(),
             store: store.clone(),
             control,
             reader,
             catalog,
-            targets: Arc::new(
-                boot.schemas
-                    .iter()
-                    .zip(&boot.targets)
-                    .zip(&boot.target_uuids)
-                    .map(|((schema, (namespace, name)), uuid)| {
-                        Ok((
-                            schema.table_id,
-                            (crate::services::target(namespace, name)?, *uuid),
-                        ))
-                    })
-                    .collect::<Result<_>>()?,
-            ),
+            targets: Arc::new(table_targets(&boot)?),
             publisher,
             maintenance,
             garbage_checked: Arc::default(),
@@ -393,9 +396,10 @@ async fn run_service(
             .collect(),
         schemas: boot
             .schemas
-            .into_iter()
-            .map(|schema| (schema.table_id, schema))
+            .iter()
+            .map(|schema| (schema.table_id, schema.clone()))
             .collect(),
+        boot,
     };
     let result = publishing
         .run(&mut ledger, &mut receive, &ack_send, &mut observation)
@@ -424,6 +428,148 @@ async fn run_service(
         }
     }
     result
+}
+
+/// Retire tables removed from the configuration while the daemon was
+/// stopped: finish any unfinished operation on their targets, settle their
+/// journaled changes and forget their copy and block records. Each target
+/// stays in the catalog as it was. The bootstrap records a table as retired
+/// only after that, so an interrupted retirement repeats on the next start.
+/// Tables retired earlier settle again: a crash may have stopped their
+/// settlement after journal registration.
+async fn retire_removed(
+    config: &Config,
+    store: &StateStore,
+    catalog: Arc<dyn iceberg::Catalog>,
+    boot: &mut crate::bootstrap::Bootstrap,
+    removed: Vec<crate::bootstrap::RemovedTable>,
+) -> Result<()> {
+    let mut ledger = ledger(store, config)?;
+    let mut blocked = BlockedTables::load(store, &SourceId(config.source.id.clone()))?;
+    for table in &boot.retired {
+        crate::bootstrap::settle_table(&mut ledger, store, *table)?;
+        crate::bootstrap::forget_copy(config, store, *table)?;
+        blocked.forget(*table)?;
+    }
+    let mut retired = Vec::with_capacity(removed.len());
+    for removed in removed {
+        let id = removed.schema.table_id;
+        if store.table_state(&id)?.pending_operation.is_some() {
+            let (namespace, name) = &removed.target;
+            let table = catalog
+                .load_table(&crate::services::target(namespace, name)?)
+                .await?;
+            ensure!(
+                table.metadata().uuid() == removed.uuid,
+                crate::exit::resync("removed table's target was replaced")
+            );
+            let publisher = TablePublisher::new(
+                store.clone(),
+                catalog.clone(),
+                crate::services::writer_config(config),
+                config.limits.batch_rows,
+                config.limits.batch_bytes,
+            )?
+            .with_read_limits(config.parquet_read.clone())?;
+            let maintenance = TableMaintenance::new(
+                store.clone(),
+                catalog.clone(),
+                config.compaction.clone(),
+                crate::services::compacted_writer_config(config),
+            )?
+            .with_read_limits(config.parquet_read.clone())?;
+            table::recover_pending(store, &publisher, &maintenance, &table, id).await?;
+        }
+        crate::bootstrap::settle_table(&mut ledger, store, id)?;
+        crate::bootstrap::forget_copy(config, store, id)?;
+        blocked.forget(id)?;
+        tracing::info!(
+            event = "table_removed",
+            table_id = id.0,
+            target = %format!("{}.{}", removed.target.0.join("."), removed.target.1),
+            "table removed; its target keeps the rows it last published"
+        );
+        retired.push(id);
+    }
+    if !retired.is_empty() {
+        boot.retired.extend(retired);
+        persist_bootstrap(store, boot)?;
+    }
+    Ok(())
+}
+
+/// What registering a reload's added tables recorded: `boot` and `config`
+/// include each table recorded before any `error`.
+struct Registration {
+    boot: crate::bootstrap::Bootstrap,
+    config: Config,
+    error: Option<anyhow::Error>,
+}
+
+/// Each table's target and its durable identity, by table.
+fn table_targets(
+    boot: &crate::bootstrap::Bootstrap,
+) -> Result<BTreeMap<TableId, (iceberg::TableIdent, uuid::Uuid)>> {
+    boot.schemas
+        .iter()
+        .zip(&boot.targets)
+        .zip(&boot.target_uuids)
+        .map(|((schema, (namespace, name)), uuid)| {
+            Ok((
+                schema.table_id,
+                (crate::services::target(namespace, name)?, *uuid),
+            ))
+        })
+        .collect()
+}
+
+/// Reconnect capture with every configured table except removed ones.
+fn send_capture_tables(
+    capture: &watch::Sender<crate::source::CaptureTables>,
+    revision: u64,
+    config: &Config,
+    boot: &crate::bootstrap::Bootstrap,
+    removing: &BTreeMap<TableId, u64>,
+) {
+    let mut config = config.clone();
+    let mut schemas = Vec::with_capacity(boot.schemas.len());
+    let mut tables = std::mem::take(&mut config.tables).into_iter();
+    for schema in &boot.schemas {
+        let table = tables
+            .next()
+            .expect("configured tables pair with the bootstrap");
+        if !removing.contains_key(&schema.table_id) {
+            config.tables.push(table);
+            schemas.push(schema.clone());
+        }
+    }
+    capture.send_replace(crate::source::CaptureTables {
+        revision,
+        config,
+        schemas,
+    });
+}
+
+/// Retired tables never publish: their share of newly registered
+/// transactions, journaled before capture stopped, completes at once.
+fn settle_retired(
+    ledger: &mut SourceLedger,
+    store: &StateStore,
+    retired: &[TableId],
+    transactions: &[flow_model::SourceTransaction],
+) -> Result<()> {
+    for table in retired {
+        let ends: Vec<_> = transactions
+            .iter()
+            .filter(|transaction| transaction.affected_tables.contains(table))
+            .map(|transaction| transaction.end_lsn)
+            .collect();
+        if !ends.is_empty() {
+            let snapshot = store.table_state(table)?.snapshot_id.unwrap_or(0);
+            ledger.table_materialized_batch(&ends, *table, snapshot)?;
+        }
+    }
+    Ok(())
 }
 
 /// A table whose block requires a resync never publishes again, so its
@@ -690,8 +836,17 @@ fn remove_scratch(path: PathBuf) -> tokio::task::JoinHandle<()> {
 /// acknowledgement until the base is published.
 struct TableCopies {
     pending: HashSet<TableId>,
+    jobs: tokio::sync::mpsc::UnboundedSender<CopyJob>,
     done: tokio::sync::mpsc::UnboundedReceiver<Result<TableId>>,
-    _driver: Option<AbortOnDrop>,
+    _driver: AbortOnDrop,
+}
+
+/// One added table's copy, with the configuration that positions it.
+struct CopyJob {
+    config: Arc<Config>,
+    index: usize,
+    schema: TableSchema,
+    uuid: uuid::Uuid,
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -703,80 +858,114 @@ impl Drop for AbortOnDrop {
 }
 
 impl TableCopies {
-    fn start(
-        config: Arc<Config>,
-        store: StateStore,
-        catalog: Arc<dyn iceberg::Catalog>,
-        boot: &crate::bootstrap::Bootstrap,
-        pending: Vec<TableId>,
-    ) -> Self {
+    fn start(store: StateStore, catalog: Arc<dyn iceberg::Catalog>) -> Self {
         let (send, done) = tokio::sync::mpsc::unbounded_channel();
-        let tables: Vec<_> = boot
-            .schemas
-            .iter()
-            .zip(&boot.target_uuids)
-            .enumerate()
-            .filter(|(_, (schema, _))| pending.contains(&schema.table_id))
-            .map(|(index, (schema, uuid))| (index, schema.clone(), *uuid))
-            .collect();
-        metrics::gauge!("flow_tables_copying").set(tables.len() as f64);
-        let driver = (!tables.is_empty()).then(|| {
-            AbortOnDrop(tokio::spawn(async move {
-                let mut remaining = tables.len();
-                for (index, schema, uuid) in tables {
-                    let mut attempt = 0u32;
-                    let result = loop {
-                        match crate::bootstrap::copy_addition(
-                            &config,
-                            &store,
-                            catalog.clone(),
-                            index,
-                            &schema,
-                            uuid,
-                        )
-                        .await
-                        {
-                            Ok(cut) => {
-                                tracing::info!(event = "table_copy_completed", table_id = schema.table_id.0, lsn = %cut, "added table base published");
-                                break Ok(schema.table_id);
-                            }
-                            Err(error) if crate::retry::transient(&error) => {
-                                tracing::warn!(event = "table_copy_retry", table_id = schema.table_id.0, attempt, error = %format!("{error:#}"), "added table copy interrupted; retrying");
-                                tokio::time::sleep(crate::retry::delay(attempt).min(Duration::from_secs(60))).await;
-                                attempt = attempt.saturating_add(1);
-                            }
-                            // A copy that cannot succeed would hold the
-                            // acknowledgement, and the source's WAL, forever.
-                            Err(error) => {
-                                break Err(error.context(format!(
-                                    "initial copy of added table {}",
-                                    schema.table_id.0
-                                )));
-                            }
+        let (jobs, mut queued) = tokio::sync::mpsc::unbounded_channel::<CopyJob>();
+        let driver = AbortOnDrop(tokio::spawn(async move {
+            while let Some(CopyJob {
+                config,
+                index,
+                schema,
+                uuid,
+            }) = queued.recv().await
+            {
+                let mut attempt = 0u32;
+                let result = loop {
+                    match crate::bootstrap::copy_addition(
+                        &config,
+                        &store,
+                        catalog.clone(),
+                        index,
+                        &schema,
+                        uuid,
+                    )
+                    .await
+                    {
+                        Ok(cut) => {
+                            tracing::info!(event = "table_copy_completed", table_id = schema.table_id.0, lsn = %cut, "added table base published");
+                            break Ok(schema.table_id);
                         }
-                    };
-                    let failed = result.is_err();
-                    remaining -= 1;
-                    metrics::gauge!("flow_tables_copying").set(remaining as f64);
-                    if send.send(result).is_err() || failed {
-                        return;
+                        Err(error) if crate::retry::transient(&error) => {
+                            tracing::warn!(event = "table_copy_retry", table_id = schema.table_id.0, attempt, error = %format!("{error:#}"), "added table copy interrupted; retrying");
+                            tokio::time::sleep(
+                                crate::retry::delay(attempt).min(Duration::from_secs(60)),
+                            )
+                            .await;
+                            attempt = attempt.saturating_add(1);
+                        }
+                        // A copy that cannot succeed would hold the
+                        // acknowledgement, and the source's WAL, forever.
+                        Err(error) => {
+                            break Err(error.context(format!(
+                                "initial copy of added table {}",
+                                schema.table_id.0
+                            )));
+                        }
                     }
+                };
+                let failed = result.is_err();
+                if send.send(result).is_err() || failed {
+                    return;
                 }
-            }))
-        });
+            }
+        }));
         Self {
-            pending: pending.into_iter().collect(),
+            pending: HashSet::new(),
+            jobs,
             done,
             _driver: driver,
         }
+    }
+
+    /// Exclude `tables` from all work until their base is published.
+    fn exclude(&mut self, tables: impl IntoIterator<Item = TableId>) {
+        self.pending.extend(tables);
+        metrics::gauge!("flow_tables_copying").set(self.pending.len() as f64);
+    }
+
+    /// Queue the copies of excluded `tables`, which `config` and `boot`
+    /// pair by position. Capture must already journal their changes.
+    fn copy(
+        &mut self,
+        config: &Arc<Config>,
+        boot: &crate::bootstrap::Bootstrap,
+        tables: &[TableId],
+    ) -> Result<()> {
+        for (index, (schema, uuid)) in boot.schemas.iter().zip(&boot.target_uuids).enumerate() {
+            if tables.contains(&schema.table_id) {
+                ensure!(
+                    self.pending.contains(&schema.table_id),
+                    "copy of an unexcluded table"
+                );
+                self.jobs
+                    .send(CopyJob {
+                        config: config.clone(),
+                        index,
+                        schema: schema.clone(),
+                        uuid: *uuid,
+                    })
+                    .context("added-table copy driver stopped")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finished(&mut self, table: TableId) {
+        self.pending.remove(&table);
+        metrics::gauge!("flow_tables_copying").set(self.pending.len() as f64);
     }
 }
 
 struct PublishRuntime {
     copies: TableCopies,
+    /// Capture's tables; each reload that changes them sends a new revision.
+    capture_tables: watch::Sender<crate::source::CaptureTables>,
+    reloads: watch::Receiver<Vec<crate::config::Table>>,
     work: TableWork,
     schemas: BTreeMap<TableId, TableSchema>,
     profiles: BTreeMap<TableId, Priority>,
+    /// The bootstrap, which pairs with `work.config.tables` by position.
+    boot: crate::bootstrap::Bootstrap,
 }
 
 /// WAL pressure must reduce warehouse work that cannot advance the source ACK.
@@ -837,12 +1026,26 @@ impl PublishRuntime {
     ) -> Result<()> {
         let Self {
             mut copies,
-            work,
-            schemas,
-            profiles,
+            capture_tables,
+            mut reloads,
+            mut work,
+            mut schemas,
+            mut profiles,
+            mut boot,
         } = self;
-        let config = &work.config;
-        let store = &work.store;
+        // Only tables change while running: reloads replace `work.config`.
+        let startup_config = work.config.clone();
+        let config = &startup_config;
+        let store = &work.store.clone();
+        let mut reloads_open = true;
+        // A reload's added tables register off the scheduler loop.
+        let mut registration: Option<tokio::task::JoinHandle<Registration>> = None;
+        // Added tables whose copy waits for capture to journal them, with the
+        // capture revision that does.
+        let mut awaiting_capture: Vec<(u64, Vec<TableId>)> = Vec::new();
+        // Removed tables, with the capture revision that stops journaling them.
+        let mut removing = BTreeMap::<TableId, u64>::new();
+        let mut capture_revision = 0u64;
         let mut blocked = BlockedTables::load(store, &SourceId(config.source.id.clone()))?
             .with_external_grace(Duration::from_secs(
                 config.limits.external_mutation_grace_secs,
@@ -1064,7 +1267,7 @@ impl PublishRuntime {
                     // The base covers the table's journaled changes at or
                     // before its cut; later ones publish from here on.
                     ledger.reconcile_table(id)?;
-                    copies.pending.remove(&id);
+                    copies.finished(id);
                     // The copy retired its own base operation.
                     applied.invalidate();
                     observation.set_copying(copies.pending.iter().copied());
@@ -1080,6 +1283,90 @@ impl PublishRuntime {
                     }
                     changed.context("source actor stopped")?;
                     capture_goal = capture_goal.max(progress.durable_lsn).max(ledger.watermarks().journal_durable_lsn);
+                    capture_revision = progress.tables_revision;
+                    // Capture now journals these tables' changes from a
+                    // position before any snapshot their copy takes.
+                    while let Some(position) = awaiting_capture.iter().position(|(revision, _)| *revision <= capture_revision) {
+                        let (_, added) = awaiting_capture.remove(position);
+                        // A table removed before its copy started retires uncopied.
+                        let (added, removed): (Vec<_>, Vec<_>) = added.into_iter().partition(|id| !removing.contains_key(id));
+                        for id in removed {
+                            copies.finished(id);
+                        }
+                        copies.copy(&work.config, &boot, &added)?;
+                    }
+                }
+                changed = reloads.changed(), if reloads_open && registration.is_none() => {
+                    if changed.is_err() {
+                        reloads_open = false;
+                        continue;
+                    }
+                    let next = reloads.borrow_and_update().clone();
+                    let planned = crate::bootstrap::plan_reload(&work.config.tables, next).and_then(|(added, removed)| {
+                        let removed: Vec<_> = removed.into_iter().map(|index| boot.schemas[index].table_id).collect();
+                        if let Some(id) = removing.keys().find(|id| !removed.contains(id)) {
+                            anyhow::bail!("table {} is being removed; adding it again requires a resync", id.0);
+                        }
+                        Ok((added, removed))
+                    });
+                    let (added, removed) = match planned {
+                        Ok(planned) => planned,
+                        Err(error) => {
+                            tracing::error!(event = "table_reload_refused", error = %format!("{error:#}"),
+                                "table reload refused; the running tables are unchanged");
+                            continue;
+                        }
+                    };
+                    let removed: Vec<_> = removed.into_iter().filter(|id| !removing.contains_key(id)).collect();
+                    if !removed.is_empty() {
+                        let revision = capture_tables.borrow().revision + 1;
+                        for id in &removed {
+                            removing.insert(*id, revision);
+                            tracing::info!(event = "table_removing", table_id = id.0,
+                                "table removed from the configuration; capture stops and its unpublished changes settle");
+                        }
+                        send_capture_tables(&capture_tables, revision, &work.config, &boot, &removing);
+                    }
+                    if added.is_empty() && removed.is_empty() {
+                        tracing::info!(event = "table_reload_unchanged", "table reload has no table changes");
+                    }
+                    if !added.is_empty() {
+                        let mut next = (*work.config).clone();
+                        next.tables.extend(added);
+                        let (mut next_boot, store, catalog) = (boot.clone(), store.clone(), work.catalog.clone());
+                        registration = Some(tokio::spawn(async move {
+                            let recorded = next_boot.schemas.len();
+                            let result = crate::bootstrap::register_additions(&next, &store, catalog.as_ref(), &mut next_boot, recorded).await;
+                            Registration { boot: next_boot, config: next, error: result.err() }
+                        }));
+                    }
+                }
+                registered = async { registration.as_mut().expect("registration").await }, if registration.is_some() => {
+                    registration = None;
+                    let Registration { boot: next_boot, config: mut next, error } = registered?;
+                    if let Some(error) = error {
+                        tracing::error!(event = "table_reload_refused", error = %format!("{error:#}"),
+                            "tables could not be added; tables recorded before the failure are copied");
+                    }
+                    // Tables the registration recorded before any failure.
+                    next.tables.truncate(next_boot.schemas.len());
+                    let added: Vec<_> = next_boot.schemas[boot.schemas.len()..].iter().map(|schema| schema.table_id).collect();
+                    if !added.is_empty() {
+                        boot = next_boot;
+                        for (schema, table) in boot.schemas.iter().zip(&next.tables).skip(boot.schemas.len() - added.len()) {
+                            schemas.insert(schema.table_id, schema.clone());
+                            profiles.insert(schema.table_id, table.priority);
+                        }
+                        work.config = Arc::new(next);
+                        work.configured = Arc::new(boot.schemas.iter().enumerate().map(|(index, schema)| (schema.table_id, index)).collect());
+                        work.targets = Arc::new(table_targets(&boot)?);
+                        copies.exclude(added.iter().copied());
+                        observation.table_sources(&work.config, &boot.schemas);
+                        observation.set_copying(copies.pending.iter().copied());
+                        let revision = capture_tables.borrow().revision + 1;
+                        awaiting_capture.push((revision, added));
+                        send_capture_tables(&capture_tables, revision, &work.config, &boot, &removing);
+                    }
                 }
                 _ = tokio::task::yield_now(), if ledger.watermarks().journal_durable_lsn < capture_goal => {
                     let registration_started = Instant::now();
@@ -1088,6 +1375,7 @@ impl PublishRuntime {
                         .collect::<flow_ingress_journal::Result<Vec<_>>>()?;
                     let registered = ledger.journaled_batch(&transactions)?;
                     ensure!(registered > 0, "capture progress has no durable journal transaction");
+                    settle_retired(ledger, store, &boot.retired, &transactions)?;
                     metrics::histogram!("flow_source_registration_seconds")
                         .record(registration_started.elapsed().as_secs_f64());
                     metrics::histogram!("flow_source_registration_transactions")
@@ -1878,6 +2166,93 @@ impl PublishRuntime {
                         }
                     }
                 }
+            }
+            let removed: Vec<_> = removing
+                .iter()
+                .map(|(id, revision)| (*id, *revision))
+                .collect();
+            for (id, revision) in removed {
+                // A copy owns its table's base operation until it publishes.
+                if copies.pending.contains(&id) {
+                    continue;
+                }
+                if blocked
+                    .get(id)
+                    .is_none_or(|record| !record.requires_resync())
+                {
+                    // Settled like a resync-only block: it never publishes again.
+                    blocked.record(id, TABLE_REMOVED, store.table_state(&id)?.pending_operation)?;
+                    if !busy.contains(&id) {
+                        pending.defer(id, &mut scheduler);
+                    }
+                    settling.insert(id);
+                }
+                let idle = revision <= capture_revision
+                    && registration.is_none()
+                    && !busy.contains(&id)
+                    && !build_active.contains(&id)
+                    && !side_active.contains(&id)
+                    && !preparing.contains_key(&id)
+                    && !main_inputs.contains_key(&id)
+                    && !ready_preparations.contains_key(&id)
+                    && !ready_builds.keys().any(|(table, _)| *table == id)
+                    && !retiring(&retiring_builds, id)
+                    && !applied
+                        .get(store)?
+                        .iter()
+                        .any(|operation| operation.table_id == id)
+                    && store.table_state(&id)?.pending_operation.is_none()
+                    && ledger
+                        .pending_table_transactions_after(id, PgLsn(0))
+                        .next()
+                        .transpose()?
+                        .is_none();
+                if !idle {
+                    continue;
+                }
+                // Capture no longer journals it, and nothing owns it: retire
+                // it. The bootstrap records the decision first; a restart
+                // repeats the cleanup that follows.
+                let index = boot
+                    .schemas
+                    .iter()
+                    .position(|schema| schema.table_id == id)
+                    .context("removed table is not recorded")?;
+                let removed = boot.remove(index);
+                boot.retired.push(id);
+                crate::bootstrap::persist_bootstrap(store, &boot)?;
+                crate::bootstrap::forget_copy(&work.config, store, id)?;
+                blocked.forget(id)?;
+                let mut next = (*work.config).clone();
+                next.tables.remove(index);
+                work.config = Arc::new(next);
+                work.configured = Arc::new(
+                    boot.schemas
+                        .iter()
+                        .enumerate()
+                        .map(|(index, schema)| (schema.table_id, index))
+                        .collect(),
+                );
+                work.targets = Arc::new(table_targets(&boot)?);
+                schemas.remove(&id);
+                profiles.remove(&id);
+                maintenance_due.remove(&id);
+                periodic_due.remove(&id);
+                idle_work.retain(|queued| *queued != id);
+                settling.remove(&id);
+                fenced_fallback.remove(&id);
+                retrying.remove(&id);
+                pending.defer(id, &mut scheduler);
+                prefolds.discard(id, "table_removed");
+                removing.remove(&id);
+                observation.table_sources(&work.config, &boot.schemas);
+                observation.write(config, ledger, capture_goal, true)?;
+                tracing::info!(
+                    event = "table_removed",
+                    table_id = id.0,
+                    target = %format!("{}.{}", removed.target.0.join("."), removed.target.1),
+                    "table removed; its target keeps the rows it last published"
+                );
             }
             excluded = blocked
                 .ids()

@@ -33,7 +33,7 @@ use std::{
 use tokio::sync::watch;
 
 pub(crate) const BOOTSTRAP: &[u8] = b"flow-daemon/bootstrap/v1";
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Bootstrap {
     #[serde(default)]
     pub(crate) explicit_projections: Vec<usize>,
@@ -48,7 +48,38 @@ pub(crate) struct Bootstrap {
     pub(crate) copied: bool,
     #[serde(default)]
     pub(crate) layout: u8,
+    /// Tables removed from a running source. Their journaled changes settle
+    /// without publication, and their index state stays, so they cannot be
+    /// added again without a resync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) retired: Vec<TableId>,
 }
+
+/// A recorded table removed from the configuration, before it is retired.
+pub(crate) struct RemovedTable {
+    pub(crate) schema: TableSchema,
+    pub(crate) target: (Vec<String>, String),
+    pub(crate) uuid: uuid::Uuid,
+}
+
+impl Bootstrap {
+    /// Take the table at `index` out of every positional list.
+    pub(crate) fn remove(&mut self, index: usize) -> RemovedTable {
+        self.explicit_projections
+            .retain(|position| *position != index);
+        for position in &mut self.explicit_projections {
+            if *position > index {
+                *position -= 1;
+            }
+        }
+        RemovedTable {
+            schema: self.schemas.remove(index),
+            target: self.targets.remove(index),
+            uuid: self.target_uuids.remove(index),
+        }
+    }
+}
+
 pub(crate) fn persist_bootstrap(store: &StateStore, bootstrap: &Bootstrap) -> Result<()> {
     store.put_source_transaction(BOOTSTRAP, &serde_json::to_vec(bootstrap)?)?;
     Ok(())
@@ -179,8 +210,12 @@ pub async fn initialize(config: Config) -> Result<()> {
             None => prepare_source(&config, &store, catalog.as_ref()).await?,
         };
         let mut config = config.clone();
-        // Added tables are copied by `run`, beside capture.
-        order_tables(&mut config, &boot)?;
+        // Added tables are copied by `run`, beside capture, which also retires
+        // removed ones.
+        ensure!(
+            order_tables(&mut config, &mut boot)?.1.is_empty(),
+            crate::exit::config("tables were removed from the configuration; `run` retires them")
+        );
         validate_config(&config, &boot)?;
         resume(&config, store, catalog, &mut boot).await
     }
@@ -384,6 +419,7 @@ async fn prepare_source(
         consistent_lsn: None,
         copied: false,
         layout: 1,
+        retired: Vec::new(),
     };
     // This records slot-creation intent before CREATE_REPLICATION_SLOT. If its
     // response is lost, the same configured slot can be recovered without reset.
@@ -734,10 +770,16 @@ pub(crate) async fn resume(
         durable_lsn: journal.durable_lsn(),
         error: None,
         publication_changed: false,
+        tables_revision: 0,
+    });
+    // The initial copy's tables never change; the sender may drop.
+    let (_, capture_tables) = watch::channel(crate::source::CaptureTables {
+        revision: 0,
+        config: config.clone(),
+        schemas: boot.schemas.clone(),
     });
     let capture = tokio::spawn(capture_loop(
-        config.clone(),
-        boot.schemas.clone(),
+        capture_tables,
         store.clone(),
         journal,
         progress_send,
@@ -1328,39 +1370,80 @@ async fn copy_and_publish(
 /// Order `config.tables` as the durable bootstrap records them, followed by
 /// tables it does not record yet, and return how many tables it records.
 /// Everything that pairs configured tables with bootstrap schemas does so by
-/// position. A recorded table missing from the configuration still requires a
-/// resync; only a PostgreSQL source with a completed bootstrap accepts added
-/// tables, which [`register_additions`] then records.
-pub(crate) fn order_tables(config: &mut Config, boot: &Bootstrap) -> Result<usize> {
+/// position. Only a PostgreSQL source with a completed bootstrap accepts
+/// changed tables: added ones follow the recorded ones, and
+/// [`register_additions`] records them; recorded ones missing from the
+/// configuration are taken out of `boot` and returned, for [`retire_removed`].
+pub(crate) fn order_tables(
+    config: &mut Config,
+    boot: &mut Bootstrap,
+) -> Result<(usize, Vec<RemovedTable>)> {
     let mut remaining = std::mem::take(&mut config.tables);
     let mut ordered = Vec::with_capacity(remaining.len());
-    for (namespace, name) in &boot.targets {
-        let position = remaining
+    let mut removed = Vec::new();
+    let mut index = 0;
+    while index < boot.targets.len() {
+        let (namespace, name) = &boot.targets[index];
+        match remaining
             .iter()
-            .position(|table| {
-                table.target_namespace == *namespace && table.target_table == *name
-            })
-            .ok_or_else(|| {
-                crate::exit::config(format!(
-                    "configured tables changed: target {}.{} was removed; explicit resynchronization is required",
-                    namespace.join("."),
-                    name
-                ))
-            })?;
-        ordered.push(remaining.remove(position));
+            .position(|table| table.target_namespace == *namespace && table.target_table == *name)
+        {
+            Some(position) => {
+                ordered.push(remaining.remove(position));
+                index += 1;
+            }
+            None => removed.push(boot.remove(index)),
+        }
     }
     let recorded = ordered.len();
-    if !remaining.is_empty() {
+    if !remaining.is_empty() || !removed.is_empty() {
         ensure!(
-            boot.copied,
+            boot.copied && boot.layout > 0 && boot.target_uuids.len() == boot.schemas.len(),
             crate::exit::config(
-                "tables were added before the initial copy completed; finish init with the original tables first"
+                "tables changed before the initial copy completed; finish init with the original tables first"
             )
         );
     }
     ordered.extend(remaining);
     config.tables = ordered;
-    Ok(recorded)
+    Ok((recorded, removed))
+}
+
+/// Compare a reloaded table list with the running `current` one. Returns the
+/// added tables and the positions of removed ones. A table that stays must
+/// keep every setting; changing one needs a restart.
+pub(crate) fn plan_reload(
+    current: &[crate::config::Table],
+    mut next: Vec<crate::config::Table>,
+) -> Result<(Vec<crate::config::Table>, Vec<usize>)> {
+    let mut removed = Vec::new();
+    for (index, table) in current.iter().enumerate() {
+        let position = next.iter().position(|candidate| {
+            candidate.target_namespace == table.target_namespace
+                && candidate.target_table == table.target_table
+        });
+        match position {
+            Some(position) => ensure!(
+                next.remove(position) == *table,
+                "settings of {}.{} changed; restart to apply them",
+                table.target_namespace.join("."),
+                table.target_table
+            ),
+            None => removed.push(index),
+        }
+    }
+    for (index, table) in next.iter().enumerate() {
+        ensure!(
+            next[..index].iter().all(|other| {
+                (&other.target_namespace, &other.target_table)
+                    != (&table.target_namespace, &table.target_table)
+            }),
+            "target {}.{} is configured twice",
+            table.target_namespace.join("."),
+            table.target_table
+        );
+    }
+    Ok((next, removed))
 }
 
 /// The durable intent to copy an added table: its copy has not started. A
@@ -1404,6 +1487,14 @@ pub(crate) async fn register_additions(
                 .all(|known| known.table_id != schema.table_id),
             crate::exit::config(format!(
                 "{}.{} is already replicated under another target",
+                configured.source_namespace, configured.source_table
+            ))
+        );
+        // Its row index still describes the target it was removed from.
+        ensure!(
+            !boot.retired.contains(&schema.table_id),
+            crate::exit::config(format!(
+                "{}.{} was removed from this source; adding it again requires a resync",
                 configured.source_namespace, configured.source_table
             ))
         );
@@ -1470,6 +1561,37 @@ pub(crate) fn pending_copies(store: &StateStore, boot: &Bootstrap) -> Result<Vec
         }
     }
     Ok(pending)
+}
+
+/// Remove an added table's copy record and staged rows, if any.
+pub(crate) fn forget_copy(config: &Config, store: &StateStore, table: TableId) -> Result<()> {
+    if let Some(copy) = TableCopy::load(store, table)? {
+        remove_staging(config, table, &copy)?;
+        store.delete_source_transaction(&TableCopy::key(table))?;
+    }
+    Ok(())
+}
+
+/// Complete every journaled transaction `table` still holds at its unchanged
+/// snapshot, so a table that never publishes again releases the source
+/// acknowledgement. Call only while no run owns the table.
+pub(crate) fn settle_table(
+    ledger: &mut SourceLedger,
+    store: &StateStore,
+    table: TableId,
+) -> Result<()> {
+    let snapshot = store.table_state(&table)?.snapshot_id.unwrap_or(0);
+    loop {
+        let ends = ledger
+            .pending_table_transactions_after(table, PgLsn(0))
+            .take(ledger.batch_capacity())
+            .map(|transaction| transaction.map(|transaction| transaction.end_lsn))
+            .collect::<Result<Vec<_>>>()?;
+        if ends.is_empty() {
+            return Ok(());
+        }
+        ledger.table_materialized_batch(&ends, table, snapshot)?;
+    }
 }
 
 /// Copy an added table under a temporary slot's snapshot and publish its base
@@ -1670,22 +1792,25 @@ mod tests {
             consistent_lsn: Some(PgLsn(1)),
             copied,
             layout: 1,
+            retired: Vec::new(),
         }
     }
 
     /// The configuration is read in bootstrap order, with added tables after,
-    /// wherever they appear; a removed table still requires a resync.
+    /// wherever they appear; removed tables leave the bootstrap's positional
+    /// lists, explicit projections included.
     #[test]
     fn configured_tables_follow_the_bootstrap_and_added_ones_follow_it() {
         let example: Config = toml::from_str(include_str!("../../../examples/flow.toml")).unwrap();
-        let boot = recorded(&example, &["orders", "items"], true);
+        let mut boot = recorded(&example, &["orders", "items"], true);
         let mut config = example.clone();
         config.tables = vec![
             named(&example, "items"),
             named(&example, "invoices"),
             named(&example, "orders"),
         ];
-        assert_eq!(order_tables(&mut config, &boot).unwrap(), 2);
+        let (recorded_tables, removed) = order_tables(&mut config, &mut boot).unwrap();
+        assert_eq!((recorded_tables, removed.len()), (2, 0));
         let order: Vec<_> = config
             .tables
             .iter()
@@ -1694,21 +1819,66 @@ mod tests {
         assert_eq!(order, ["orders", "items", "invoices"]);
         validate_config(&config, &boot).unwrap();
 
+        let mut boot = recorded(&example, &["orders", "items", "invoices"], true);
+        boot.explicit_projections = vec![0, 2];
         let mut removed = example.clone();
-        removed.tables = vec![named(&example, "orders"), named(&example, "invoices")];
-        let error = order_tables(&mut removed, &boot).unwrap_err();
-        assert!(format!("{error:#}").contains("was removed"), "{error:#}");
+        removed.tables = vec![named(&example, "invoices"), named(&example, "items")];
+        let (recorded_tables, removed_tables) = order_tables(&mut removed, &mut boot).unwrap();
+        assert_eq!(recorded_tables, 2);
+        assert_eq!(removed_tables.len(), 1);
+        assert_eq!(removed_tables[0].target.1, "orders");
+        assert_eq!(boot.targets.len(), 2);
+        assert_eq!(boot.target_uuids.len(), 2);
+        assert_eq!(boot.schemas[0].table_id, TableId(2));
+        assert_eq!(boot.explicit_projections, [1]);
 
-        let copying = recorded(&example, &["orders"], false);
+        let mut copying = recorded(&example, &["orders"], false);
         let mut early = example.clone();
         early.tables = vec![named(&example, "orders"), named(&example, "items")];
-        let error = order_tables(&mut early, &copying).unwrap_err();
+        let Err(error) = order_tables(&mut early, &mut copying) else {
+            panic!("tables changed before the initial copy completed")
+        };
         assert!(
             format!("{error:#}").contains("before the initial copy"),
             "{error:#}"
         );
         // An unfinished bootstrap still requires its exact table set.
         assert!(validate_config(&early, &copying).is_err());
+        let mut copying = recorded(&example, &["orders", "items"], false);
+        let mut early = example.clone();
+        early.tables = vec![named(&example, "orders")];
+        assert!(order_tables(&mut early, &mut copying).is_err());
+    }
+
+    /// A reload adds new targets and removes missing ones; a kept table must
+    /// keep every setting and a target may appear once.
+    #[test]
+    fn reloads_add_and_remove_tables_but_keep_settings() {
+        let example: Config = toml::from_str(include_str!("../../../examples/flow.toml")).unwrap();
+        let current = vec![named(&example, "orders"), named(&example, "items")];
+        let (added, removed) = plan_reload(
+            &current,
+            vec![named(&example, "invoices"), named(&example, "items")],
+        )
+        .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].target_table, "invoices");
+        assert_eq!(removed, [0]);
+        let (added, removed) = plan_reload(&current, current.clone()).unwrap();
+        assert!(added.is_empty() && removed.is_empty());
+
+        let mut changed = current.clone();
+        changed[1].priority = flow_coordinator::Priority::Efficient;
+        let Err(error) = plan_reload(&current, changed) else {
+            panic!("a changed setting was reloaded")
+        };
+        assert!(format!("{error:#}").contains("restart"), "{error:#}");
+        let twice = vec![
+            named(&example, "orders"),
+            named(&example, "invoices"),
+            named(&example, "invoices"),
+        ];
+        assert!(plan_reload(&current, twice).is_err());
     }
     use flow_coordinator::{AckMode, JournalDurability};
     use flow_state_store::StateStoreOptions;
@@ -1791,6 +1961,7 @@ mod tests {
             consistent_lsn: Some(PgLsn(41)),
             copied: false,
             layout: 1,
+            retired: Vec::new(),
         };
         persist_bootstrap(&store, &boot).unwrap();
         let stale = root.path().join("stale-index");
