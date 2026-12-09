@@ -299,14 +299,20 @@ pub struct TableMaintenance {
 /// spec in the background, each within a byte budget refilled per hour.
 #[derive(Debug, Default)]
 struct PartitionConversion {
-    tables: BTreeSet<TableId>,
+    /// Tables added while running join it.
+    tables: std::sync::RwLock<BTreeSet<TableId>>,
     budgets: std::sync::Mutex<HashMap<TableId, (std::time::Instant, u64)>>,
 }
 
 impl PartitionConversion {
     /// Bytes `table` may convert now, at most one rewrite's input.
     fn available(&self, table: TableId, policy: &Policy) -> u64 {
-        if !self.tables.contains(&table) || policy.partition_convert_bytes_per_hour == 0 {
+        let converts = self
+            .tables
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&table);
+        if !converts || policy.partition_convert_bytes_per_hour == 0 {
             return 0;
         }
         let now = std::time::Instant::now();
@@ -364,10 +370,31 @@ impl TableMaintenance {
     /// only when compaction rewrites it for another reason.
     pub fn with_partition_conversion(mut self, tables: impl IntoIterator<Item = TableId>) -> Self {
         self.conversion = Arc::new(PartitionConversion {
-            tables: tables.into_iter().collect(),
+            tables: std::sync::RwLock::new(tables.into_iter().collect()),
             budgets: Default::default(),
         });
         self
+    }
+
+    /// Maintain a table added while running as one configured at startup:
+    /// sketch `selection`'s columns and publish their statistics, and
+    /// convert its partitions in the background if `converts`.
+    pub fn add_table(
+        &self,
+        table: TableId,
+        selection: Option<Arc<flow_materializer::SketchSelection>>,
+        converts: bool,
+    ) {
+        if let Some(selection) = selection {
+            self.statistics.select(table, selection);
+        }
+        if converts {
+            self.conversion
+                .tables
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(table);
+        }
     }
 
     /// `policy` for `table`, converting within its budget if it may.

@@ -203,6 +203,30 @@ fn control_survives_process_exit_and_total_index_loss_at_catalog_boundaries() {
 }
 
 #[test]
+fn rebuilt_generation_carries_the_state_of_a_table_it_does_not_index() {
+    let temp = TempDir::new().unwrap();
+    let (control, index) = initialize(temp.path());
+    let retired = index.table_state(&TableId(7)).unwrap();
+    assert_eq!(retired.snapshot_id, Some(1));
+    // A live index's table states follow its publications only.
+    assert!(index.carry_table_state(&TableId(7), &retired).is_err());
+    drop(index);
+    let replacement = StateStore::open(temp.path().join("rebuilt"), options()).unwrap();
+    replacement
+        .complete_noop(&TableId(8), PgLsn(10), 1)
+        .unwrap();
+    assert!(control.activate_rebuilt(&replacement).is_err());
+    replacement
+        .carry_table_state(&TableId(7), &retired)
+        .unwrap();
+    let selected = control.activate_rebuilt(&replacement).unwrap();
+    drop(replacement);
+    let index = StateStore::open_with_control(&selected.path, options(), control).unwrap();
+    assert_eq!(index.table_state(&TableId(7)).unwrap(), retired);
+    assert!(index.index_is_empty(&TableId(7)).unwrap());
+}
+
+#[test]
 fn incompatible_indexes_cannot_be_used_or_adopted_as_new_authority() {
     for revision_delta in [-1_i64, 0, 1] {
         let temp = TempDir::new().unwrap();

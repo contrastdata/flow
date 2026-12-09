@@ -1400,7 +1400,11 @@ async fn measure_added_table_copy_beside_capture() {
                     let copying = copied_at.is_none();
                     samples.push((started.elapsed().as_secs_f64(), lag, copying));
                     // `rows` with the harness's seed row.
-                    if copied_at.is_none() && published_rows(&name, "items").await as i64 == rows {
+                    // The target exists once the status reports the registered table.
+                    if copied_at.is_none()
+                        && reports(&config, "items")
+                        && published_rows(&name, "items").await as i64 == rows
+                    {
                         copied_at = Some(started.elapsed());
                     }
                     if copied_at.is_some_and(|at| started.elapsed() > at + Duration::from_secs(10)) {
@@ -1908,6 +1912,274 @@ async fn live_reload_survives_interruptions() {
         })
         .await;
     }
+    drop(sql);
+    sql_task.await.unwrap().unwrap();
+}
+
+/// Lose the active index generation, so the next start rebuilds it.
+fn lose_index(config: &Config) {
+    let control = flow_state_store::ControlStore::open(config.state_dir.join("control")).unwrap();
+    let active = control.active_generation().unwrap().unwrap();
+    drop(control);
+    std::fs::rename(&active.path, active.path.with_extension("lost")).unwrap();
+}
+
+/// Run the daemon until it stops, and return its error.
+async fn run_until_error(config: &Config) -> String {
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(90),
+        Box::pin(crate::runtime::run(config.clone(), false)),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let error = stopped
+        .expect("the daemon keeps running")
+        .expect_err("the daemon stopped without an error");
+    format!("{error:#}")
+}
+
+/// Insert row `id` into each of `tables` and wait until each matches its source.
+async fn publishes(sql: &Client, name: &str, id: i64, tables: &[&str]) {
+    for table in tables {
+        sql.batch_execute(&format!("INSERT INTO {name}.{table} VALUES ({id}, 'row')"))
+            .await
+            .unwrap();
+    }
+    until("the running tables publish", || async {
+        for table in tables {
+            if published_values(name, table).await != source_values(sql, name, table).await {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+}
+
+/// A source that retired a table still rebuilds its row index, from Iceberg
+/// and from a checkpoint, also on the start that retires another table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FLOW_POSTGRES_URL"]
+async fn live_index_rebuilds_after_tables_retire() {
+    let url = std::env::var("FLOW_POSTGRES_URL").expect("FLOW_POSTGRES_URL");
+    let (sql, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let sql_task = tokio::spawn(connection);
+    let seed = "CREATE TABLE {name}.extra (id bigint PRIMARY KEY, status text);
+                INSERT INTO {name}.extra VALUES (1, 'seed');
+                ALTER PUBLICATION {name} ADD TABLE {name}.extra;";
+    for checkpoints in [false, true] {
+        let configure = |config: &mut Config| {
+            let mut extra = config.tables[0].clone();
+            extra.source_table = "extra".into();
+            extra.target_table = "extra".into();
+            config.tables.push(extra);
+            if checkpoints {
+                config.limits.checkpoint_interval_secs = 1;
+            }
+        };
+        with_source(
+            &url,
+            &sql,
+            "retired_rebuild",
+            seed,
+            configure,
+            |config, name| {
+                let sql = &sql;
+                async move {
+                    let name = name.as_str();
+                    crate::bootstrap::initialize(config.clone()).await.unwrap();
+                    Box::pin(run_until(
+                        &config,
+                        publishes(sql, name, 2, &["orders", "items", "extra"]),
+                    ))
+                    .await;
+
+                    // orders retires on a start with an intact index.
+                    let mut kept = config.clone();
+                    kept.tables.remove(0);
+                    Box::pin(run_until(&kept, async {
+                        publishes(sql, name, 3, &["items", "extra"]).await;
+                        until("orders retires", || async { !reports(&kept, "orders") }).await;
+                        if checkpoints {
+                            // Past a checkpoint that records the retired table.
+                            tokio::time::sleep(Duration::from_secs(12)).await;
+                        }
+                    }))
+                    .await;
+                    if checkpoints {
+                        let control =
+                            flow_state_store::ControlStore::open(kept.state_dir.join("control"))
+                                .unwrap();
+                        assert!(!control.checkpoints().unwrap().is_empty());
+                    }
+                    let frozen = published_values(name, "orders").await;
+
+                    lose_index(&kept);
+                    Box::pin(run_until(
+                        &kept,
+                        publishes(sql, name, 4, &["items", "extra"]),
+                    ))
+                    .await;
+
+                    // extra is removed on a start that also rebuilds the index.
+                    let mut last = kept.clone();
+                    last.tables.pop();
+                    lose_index(&kept);
+                    Box::pin(run_until(&last, async {
+                        publishes(sql, name, 5, &["items"]).await;
+                        until("extra retires", || async { !reports(&last, "extra") }).await;
+                    }))
+                    .await;
+                    lose_index(&last);
+                    Box::pin(run_until(&last, publishes(sql, name, 6, &["items"]))).await;
+                    assert_eq!(published_values(name, "orders").await, frozen);
+                    assert!(
+                        blocked_tables(&last).is_empty(),
+                        "{:?}",
+                        blocked_tables(&last)
+                    );
+                }
+            },
+        )
+        .await;
+    }
+    drop(sql);
+    sql_task.await.unwrap().unwrap();
+}
+
+/// A change that removes a table and adds one that cannot be added removes
+/// nothing, on a reload and on a start, and the same removal with a table
+/// that can be added applies. A table removed before its copy starts leaves
+/// no copy in the status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FLOW_POSTGRES_URL"]
+async fn live_refused_table_changes_remove_no_table() {
+    let url = std::env::var("FLOW_POSTGRES_URL").expect("FLOW_POSTGRES_URL");
+    let (sql, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let sql_task = tokio::spawn(connection);
+    let seed = "CREATE TABLE {name}.extra (id bigint PRIMARY KEY, status text);
+                INSERT INTO {name}.extra VALUES (1, 'seed');
+                CREATE TABLE {name}.later (id bigint PRIMARY KEY, status text);
+                INSERT INTO {name}.later VALUES (1, 'seed');
+                CREATE TABLE {name}.spare (id bigint PRIMARY KEY, status text);
+                ALTER PUBLICATION {name} ADD TABLE {name}.extra, {name}.later, {name}.spare;";
+    with_source(
+        &url,
+        &sql,
+        "refused_changes",
+        seed,
+        |_| {},
+        |config, name| {
+            let sql = &sql;
+            async move {
+                let (config, name) = (&config, name.as_str());
+                let orders = &config.tables[0];
+                // `source` replicated into `target`.
+                let configured = move |source: &str, target: &str| {
+                    let mut configured = orders.clone();
+                    configured.source_table = source.into();
+                    configured.target_table = target.into();
+                    configured
+                };
+                crate::bootstrap::initialize(config.clone()).await.unwrap();
+                Box::pin(run_reloading(config, |reload| async move {
+                    until("both tables are reported", || async {
+                        reports(config, "orders") && reports(config, "items")
+                    })
+                    .await;
+                    publishes(sql, name, 10, &["orders", "items"]).await;
+                    for (id, added) in [
+                        // Not a source table.
+                        (11, configured("missing", "missing")),
+                        // items again, under another target.
+                        (12, configured("items", "items_moved")),
+                    ] {
+                        reload.send_replace(vec![orders.clone(), added]);
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        assert!(reports(config, "items"));
+                        publishes(sql, name, id, &["orders", "items"]).await;
+                    }
+
+                    // The same removal with a table that can be added applies.
+                    reload.send_replace(vec![orders.clone(), configured("extra", "extra")]);
+                    until("extra is copied and items retires", || async {
+                        reports(config, "orders")
+                            && reports(config, "extra")
+                            && !reports(config, "items")
+                            && published_values(name, "extra").await
+                                == source_values(sql, name, "extra").await
+                    })
+                    .await;
+                    publishes(sql, name, 13, &["orders", "extra"]).await;
+
+                    // A target that holds rows, here the one items left, cannot
+                    // take an added table.
+                    reload.send_replace(vec![orders.clone(), configured("later", "items")]);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    assert!(reports(config, "extra") && !reports(config, "later"));
+                    publishes(sql, name, 14, &["orders", "extra"]).await;
+
+                    // later is removed as soon as it is recorded, before capture
+                    // reconnects with it and its copy starts.
+                    let running = vec![orders.clone(), configured("extra", "extra")];
+                    let mut with_later = running.clone();
+                    with_later.push(configured("later", "later"));
+                    reload.send_replace(with_later);
+                    let target = iceberg::TableIdent::new(
+                        iceberg::NamespaceIdent::new(name.into()),
+                        "later".into(),
+                    );
+                    let recording = Instant::now();
+                    while !test_catalog(name).table_exists(&target).await.unwrap() {
+                        assert!(
+                            recording.elapsed() < Duration::from_secs(60),
+                            "later is not recorded"
+                        );
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    reload.send_replace(running);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    until("later retires and no copy is reported", || async {
+                        reports(config, "orders")
+                            && !reports(config, "later")
+                            && status(config)["copying_tables"]
+                                .as_array()
+                                .is_none_or(|tables| tables.is_empty())
+                    })
+                    .await;
+                    publishes(sql, name, 15, &["orders", "extra"]).await;
+                }))
+                .await;
+
+                // Stopped. Neither start below retires extra or orders.
+                let mut running = config.clone();
+                running.tables = vec![orders.clone(), configured("extra", "extra")];
+                let mut moved = running.clone();
+                moved.tables = vec![
+                    configured("orders", "orders_moved"),
+                    configured("extra", "extra"),
+                ];
+                let error = run_until_error(&moved).await;
+                assert!(
+                    error.contains("moving it to another target requires a resync"),
+                    "{error}"
+                );
+                let mut occupied = running.clone();
+                occupied.tables = vec![orders.clone(), configured("spare", "items")];
+                let error = run_until_error(&occupied).await;
+                assert!(error.contains("must be absent, or empty"), "{error}");
+                Box::pin(run_until(&running, async {
+                    until("both tables are reported", || async {
+                        reports(&running, "orders") && reports(&running, "extra")
+                    })
+                    .await;
+                    publishes(sql, name, 16, &["orders", "extra"]).await;
+                }))
+                .await;
+            }
+        },
+    )
+    .await;
     drop(sql);
     sql_task.await.unwrap().unwrap();
 }

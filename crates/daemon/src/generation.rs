@@ -9,7 +9,7 @@ use flow_coordinator::{
 };
 use flow_materializer::iceberg_schema;
 use flow_model::{SourceId, TableId, TableSchema};
-use flow_state_store::{ControlStore, StateStore, StateStoreOptions};
+use flow_state_store::{ControlStore, StateStore, StateStoreOptions, TableState};
 use iceberg::{Catalog, table::Table};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -250,12 +250,15 @@ pub(crate) fn check_storage(config: &Config) -> Result<()> {
 /// The caller must validate persisted target UUIDs before invoking this method.
 /// A fresh catalog scan preserves control watermarks; it never invents source
 /// progress from a row count or a snapshot's current sequence number.
+/// `retired` tables keep their durable state without an index: they never
+/// publish again, and their targets may be gone.
 pub(crate) async fn rebuild(
     config: &Config,
     control: ControlStore,
     catalog: Arc<dyn Catalog>,
     schemas: &[TableSchema],
     targets: &BTreeMap<TableId, Table>,
+    retired: &[TableId],
 ) -> Result<StateStore> {
     let started = Instant::now();
     let previous = control.active_generation()?;
@@ -314,13 +317,18 @@ pub(crate) async fn rebuild(
             anyhow::bail!("target schema has no durable source lineage")
         })
         .collect::<Result<Vec<_>>>()?;
-    let authority: BTreeMap<_, _> = control.table_states()?.into_iter().collect();
+    let (carried, indexed) = control
+        .table_states()?
+        .into_iter()
+        .partition(|(id, _)| retired.contains(id));
+    let authority = Authority { indexed, carried };
     ensure!(
-        authority.len() == schemas.len(),
+        authority.indexed.len() == schemas.len(),
         "durable control does not cover every source table; recover initialization before rebuilding"
     );
     for schema in &schemas {
         let state = authority
+            .indexed
             .get(&schema.table_id)
             .context("source table has no durable watermark")?;
         ensure!(
@@ -338,15 +346,12 @@ pub(crate) async fn rebuild(
     let mut restored_candidate = None;
     for checkpoint in &checkpoints {
         let usable = checkpoint.pending_operations.is_empty()
-            && checkpoint.tables.len() == authority.len()
-            && checkpoint.tables.iter().all(|(id, state)| {
-                authority.get(id).is_some_and(|current| {
-                    state.materialized_lsn == current.materialized_lsn
-                        && state.schema_version == current.schema_version
-                        && targets.get(id).is_some_and(|table| {
-                            table.metadata().current_snapshot_id() == state.snapshot_id
-                        })
-                })
+            && authority.indexed_by(checkpoint, |id, state, current| {
+                state.materialized_lsn == current.materialized_lsn
+                    && state.schema_version == current.schema_version
+                    && targets.get(id).is_some_and(|table| {
+                        table.metadata().current_snapshot_id() == state.snapshot_id
+                    })
             });
         if !usable || !checkpoint.path.join("CURRENT").is_file() {
             continue;
@@ -393,17 +398,18 @@ pub(crate) async fn rebuild(
                     schema,
                     candidate.store().clone(),
                     scratch.clone(),
-                    authority
-                        .get(&schema.table_id)
-                        .expect("validated above")
-                        .materialized_lsn,
-                    authority[&schema.table_id].schema_version,
+                    authority.indexed[&schema.table_id].materialized_lsn,
+                    authority.indexed[&schema.table_id].schema_version,
                 )
                 .await?;
         }
         drop(maintenance);
         drop(scratch);
         scratch_directory.remove()?;
+    }
+    // A restored checkpoint may predate a retired table's last publication.
+    for (id, state) in &authority.carried {
+        candidate.store().carry_table_state(id, state)?;
     }
     // An external rewrite can race a multi-table scan. Never select locations
     // from an older head and start emitting position deletes against the new one.
@@ -454,6 +460,35 @@ pub(crate) async fn rebuild(
     Ok(store)
 }
 
+/// The durable state of every table, by what a rebuilt index holds for it.
+struct Authority {
+    /// Configured tables, whose rows the index holds.
+    indexed: BTreeMap<TableId, TableState>,
+    /// Retired tables, whose state it carries without rows.
+    carried: BTreeMap<TableId, TableState>,
+}
+
+impl Authority {
+    /// Whether `checkpoint` indexes exactly the indexed tables, each in a
+    /// state `accepts` against its durable one. Carried tables are not
+    /// compared: the rebuild records their durable state itself.
+    fn indexed_by(
+        &self,
+        checkpoint: &flow_state_store::CheckpointRecord,
+        accepts: impl Fn(&TableId, &TableState, &TableState) -> bool,
+    ) -> bool {
+        let mut indexed = 0;
+        checkpoint.tables.iter().all(|(id, state)| {
+            self.carried.contains_key(id) || {
+                indexed += 1;
+                self.indexed
+                    .get(id)
+                    .is_some_and(|current| accepts(id, state, current))
+            }
+        }) && indexed == self.indexed.len()
+    }
+}
+
 /// Restore the newest checkpoint that no longer matches the catalog heads and
 /// advance it table by table from Iceberg file changes, instead of rescanning
 /// every table. Any failure discards the candidate; the caller then rebuilds.
@@ -463,23 +498,19 @@ async fn catch_up_checkpoint(
     catalog: &Arc<dyn Catalog>,
     schemas: &[TableSchema],
     targets: &BTreeMap<TableId, Table>,
-    authority: &BTreeMap<TableId, flow_state_store::TableState>,
+    authority: &Authority,
     checkpoints: &[flow_state_store::CheckpointRecord],
 ) -> Result<Option<RebuildCandidate>> {
     for checkpoint in checkpoints {
-        let eligible = checkpoint.tables.len() == authority.len()
-            && checkpoint.tables.iter().all(|(id, state)| {
-                authority.get(id).is_some_and(|current| {
-                    state.materialized_lsn <= current.materialized_lsn
-                        && state.schema_version <= current.schema_version
-                        && targets.get(id).is_some_and(|table| {
-                            state
-                                .snapshot_id
-                                .is_none_or(|id| table.metadata().snapshot_by_id(id).is_some())
-                        })
+        let eligible = authority.indexed_by(checkpoint, |id, state, current| {
+            state.materialized_lsn <= current.materialized_lsn
+                && state.schema_version <= current.schema_version
+                && targets.get(id).is_some_and(|table| {
+                    state
+                        .snapshot_id
+                        .is_none_or(|id| table.metadata().snapshot_by_id(id).is_some())
                 })
-            })
-            && checkpoint.path.join("CURRENT").is_file();
+        }) && checkpoint.path.join("CURRENT").is_file();
         if !eligible {
             continue;
         }
@@ -515,7 +546,7 @@ async fn catch_up_checkpoint(
             let maintenance = index_maintenance(config, candidate.store(), catalog)?;
             let mut totals = flow_coordinator::CatchUpStats::default();
             for schema in schemas {
-                let current = &authority[&schema.table_id];
+                let current = &authority.indexed[&schema.table_id];
                 let stats = maintenance
                     .catch_up_index(
                         &targets[&schema.table_id],

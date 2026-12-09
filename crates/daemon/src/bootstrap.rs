@@ -261,7 +261,15 @@ async fn open_bootstrap_state(config: &Config, catalog: Arc<dyn Catalog>) -> Res
                 );
             }
             tracing::warn!(%error, "rebuilding the bootstrap index from durable control and Iceberg");
-            crate::generation::rebuild(config, control, catalog, &boot.schemas, &targets).await
+            crate::generation::rebuild(
+                config,
+                control,
+                catalog,
+                &boot.schemas,
+                &targets,
+                &boot.retired,
+            )
+            .await
         }
         Err(error) => Err(error),
     }
@@ -1381,6 +1389,15 @@ pub(crate) fn order_tables(
     let mut remaining = std::mem::take(&mut config.tables);
     let mut ordered = Vec::with_capacity(remaining.len());
     let mut removed = Vec::new();
+    // Checked before a table leaves `boot`: a bootstrap that cannot accept
+    // changed tables may not record every positional list.
+    let changeable =
+        boot.copied && boot.layout > 0 && boot.target_uuids.len() == boot.schemas.len();
+    let unchangeable = || {
+        crate::exit::config(
+            "tables changed before the initial copy completed; finish init with the original tables first",
+        )
+    };
     let mut index = 0;
     while index < boot.targets.len() {
         let (namespace, name) = &boot.targets[index];
@@ -1392,18 +1409,14 @@ pub(crate) fn order_tables(
                 ordered.push(remaining.remove(position));
                 index += 1;
             }
-            None => removed.push(boot.remove(index)),
+            None => {
+                ensure!(changeable, unchangeable());
+                removed.push(boot.remove(index));
+            }
         }
     }
     let recorded = ordered.len();
-    if !remaining.is_empty() || !removed.is_empty() {
-        ensure!(
-            boot.copied && boot.layout > 0 && boot.target_uuids.len() == boot.schemas.len(),
-            crate::exit::config(
-                "tables changed before the initial copy completed; finish init with the original tables first"
-            )
-        );
-    }
+    ensure!(remaining.is_empty() || changeable, unchangeable());
     ordered.extend(remaining);
     config.tables = ordered;
     Ok((recorded, removed))
@@ -1470,6 +1483,22 @@ pub(crate) async fn register_additions(
     boot: &mut Bootstrap,
     recorded: usize,
 ) -> Result<Vec<TableId>> {
+    let schemas = validate_additions(config, catalog, boot, recorded, &[]).await?;
+    record_additions(config, store, catalog, boot, schemas).await
+}
+
+/// Check that the configured tables after the first `recorded` can be added,
+/// and return their schemas. Nothing is recorded, so a change that also
+/// removes tables is refused whole before any of them retires. `removing`
+/// tables, which the same change already took out of `boot`, cannot be added
+/// under another target, like retired ones.
+pub(crate) async fn validate_additions(
+    config: &Config,
+    catalog: &dyn Catalog,
+    boot: &Bootstrap,
+    recorded: usize,
+    removing: &[TableId],
+) -> Result<Vec<TableSchema>> {
     let sql = connect(config, false).await?;
     let mut schemas = boot.schemas.clone();
     for configured in &config.tables[recorded..] {
@@ -1498,7 +1527,28 @@ pub(crate) async fn register_additions(
                 configured.source_namespace, configured.source_table
             ))
         );
+        ensure!(
+            !removing.contains(&schema.table_id),
+            crate::exit::config(format!(
+                "{}.{} is replicated under a target this change removes; moving it to another target requires a resync",
+                configured.source_namespace, configured.source_table
+            ))
+        );
         validate_source_table(&sql, configured, &schema).await?;
+        let id = target(&configured.target_namespace, &configured.target_table)?;
+        if catalog.namespace_exists(&id.namespace).await? && catalog.table_exists(&id).await? {
+            let existing = catalog.load_table(&id).await?;
+            ensure!(
+                existing.metadata().current_snapshot_id().is_none()
+                    && *existing.metadata().current_schema().as_ref()
+                        == flow_materializer::iceberg_schema(&schema)?,
+                crate::exit::config(format!(
+                    "target {}.{} of an added table must be absent, or empty with the configured schema",
+                    configured.target_namespace.join("."),
+                    configured.target_table
+                ))
+            );
+        }
         schemas.push(schema);
     }
     // Every added table must be published as configured before it is
@@ -1517,7 +1567,21 @@ pub(crate) async fn register_additions(
             violation.table.0, violation.reason, config.source.publication
         )));
     }
-    for (offset, schema) in schemas[recorded..].iter().enumerate() {
+    Ok(schemas.split_off(recorded))
+}
+
+/// Record tables [`validate_additions`] accepted, as the configured tables
+/// after those `boot` records.
+pub(crate) async fn record_additions(
+    config: &Config,
+    store: &StateStore,
+    catalog: &dyn Catalog,
+    boot: &mut Bootstrap,
+    schemas: Vec<TableSchema>,
+) -> Result<Vec<TableId>> {
+    let recorded = boot.schemas.len();
+    let added = schemas.iter().map(|schema| schema.table_id).collect();
+    for (offset, schema) in schemas.iter().enumerate() {
         let index = recorded + offset;
         let configured = &config.tables[index];
         let uuid = empty_target(store, catalog, configured, schema).await?;
@@ -1844,6 +1908,18 @@ mod tests {
         );
         // An unfinished bootstrap still requires its exact table set.
         assert!(validate_config(&early, &copying).is_err());
+
+        // A bootstrap from before target identities were recorded refuses a
+        // removed table before taking it out of its lists.
+        let mut legacy = recorded(&example, &["orders", "items"], true);
+        legacy.target_uuids.clear();
+        let mut fewer = example.clone();
+        fewer.tables = vec![named(&example, "orders")];
+        let Err(error) = order_tables(&mut fewer, &mut legacy) else {
+            panic!("tables changed on a bootstrap without target identities")
+        };
+        assert_eq!(crate::exit::classify(&error).0, crate::exit::Class::Config);
+        assert_eq!(legacy.schemas.len(), 2);
         let mut copying = recorded(&example, &["orders", "items"], false);
         let mut early = example.clone();
         early.tables = vec![named(&example, "orders")];
