@@ -22,6 +22,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Discard `id`'s building operation or resolve a prepared one.
+pub(super) async fn recover_pending(
+    store: &StateStore,
+    publisher: &TablePublisher,
+    maintenance: &TableMaintenance,
+    table: &Table,
+    id: TableId,
+) -> Result<PendingRecovery> {
+    let Some(operation) = store.table_state(&id)?.pending_operation else {
+        return Ok(PendingRecovery::Local);
+    };
+    let record = store
+        .operation(&operation)?
+        .context("table fence has no operation")?;
+    match (record.phase, record.operation.kind) {
+        (OperationPhase::Building, _) => {
+            store.discard_uncommitted(&operation)?;
+            store.discard_transaction(&operation.0)?;
+            Ok(PendingRecovery::Local)
+        }
+        (_, OperationKind::Ingest) => {
+            let recovery = publisher.recover(table, &operation).await;
+            discard_unowned_spool(store.clone(), operation.clone()).await?;
+            recovery?;
+            Ok(PendingRecovery::Ingest)
+        }
+        (_, OperationKind::Rewrite | OperationKind::Reconcile | OperationKind::ManifestRewrite) => {
+            maintenance.recover(table, &operation).await?;
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || store.forget_applied(&operation)).await??;
+            Ok(PendingRecovery::Catalog)
+        }
+        _ => bail!("index reconstruction must finish before publication"),
+    }
+}
+
 async fn discard_unowned_spool(store: StateStore, operation: OperationId) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         if store.operation(&operation)?.is_none() {
@@ -400,7 +436,7 @@ pub(super) struct TableWork {
 
 /// What recovering a table's unfinished operation did.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingRecovery {
+pub(super) enum PendingRecovery {
     /// Nothing, or a building operation discarded without the catalog.
     Local,
     /// A maintenance operation was resolved, possibly by a catalog commit.
@@ -796,38 +832,8 @@ impl TableWork {
         Ok((table.metadata().uuid() == *uuid).then_some(table))
     }
 
-    /// Discard a building operation or resolve a prepared one.
     async fn recover_pending(&self, table: &Table, id: TableId) -> Result<PendingRecovery> {
-        let Some(operation) = self.store.table_state(&id)?.pending_operation else {
-            return Ok(PendingRecovery::Local);
-        };
-        let record = self
-            .store
-            .operation(&operation)?
-            .context("table fence has no operation")?;
-        match (record.phase, record.operation.kind) {
-            (OperationPhase::Building, _) => {
-                self.store.discard_uncommitted(&operation)?;
-                self.store.discard_transaction(&operation.0)?;
-                Ok(PendingRecovery::Local)
-            }
-            (_, OperationKind::Ingest) => {
-                let recovery = self.publisher.recover(table, &operation).await;
-                discard_unowned_spool(self.store.clone(), operation.clone()).await?;
-                recovery?;
-                Ok(PendingRecovery::Ingest)
-            }
-            (
-                _,
-                OperationKind::Rewrite | OperationKind::Reconcile | OperationKind::ManifestRewrite,
-            ) => {
-                self.maintenance.recover(table, &operation).await?;
-                let store = self.store.clone();
-                tokio::task::spawn_blocking(move || store.forget_applied(&operation)).await??;
-                Ok(PendingRecovery::Catalog)
-            }
-            _ => bail!("index reconstruction must finish before publication"),
-        }
+        recover_pending(&self.store, &self.publisher, &self.maintenance, table, id).await
     }
 
     #[allow(clippy::too_many_arguments)]

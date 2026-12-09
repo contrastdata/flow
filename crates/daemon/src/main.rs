@@ -255,7 +255,12 @@ async fn command(cli: Cli) -> Result<ExitCode> {
             source_tls::warn_if_unauthenticated(&config);
             let _http = http::start(&config).await?;
             let compaction = roles.iter().any(|r| r == "compactor");
-            replicated(&config, runtime::run(config.clone(), compaction)).await
+            let reloads = lifecycle::table_reloads(&cli.config, &config)?;
+            replicated(
+                &config,
+                runtime::run_with_reloads(config.clone(), compaction, reloads),
+            )
+            .await
         }
         Command::Layout { table, json } => {
             layout::run(&config, table.as_deref(), json).await?;

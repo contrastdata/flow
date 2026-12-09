@@ -1434,3 +1434,480 @@ async fn measure_added_table_copy_beside_capture() {
     drop(sql);
     sql_task.await.unwrap().unwrap();
 }
+
+/// Whether `status.json` lists `table`'s progress.
+fn reports(config: &Config, table: &str) -> bool {
+    status(config)["table_progress"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|progress| progress["source_table"] == table)
+}
+
+/// Run `checks` against a daemon that applies each table list sent on the
+/// returned channel, as a SIGHUP does, and panic if the daemon stops.
+async fn run_reloading<F, Fut>(config: &Config, checks: F)
+where
+    F: FnOnce(tokio::sync::watch::Sender<Vec<crate::config::Table>>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    {
+        let (reload, reloads) = tokio::sync::watch::channel(config.tables.clone());
+        let daemon = crate::runtime::run_with_reloads(config.clone(), true, reloads);
+        tokio::pin!(daemon);
+        tokio::select! {
+            result = &mut daemon => panic!("daemon stopped: {result:?}"),
+            () = checks(reload) => {}
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+/// Commit one transaction touching both tables every 20 ms until `stop`,
+/// recording when each `orders` insert committed.
+fn steady_writes(
+    sql: Client,
+    name: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    written: Arc<std::sync::Mutex<Vec<Instant>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut step = 0i64;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            sql.batch_execute(&format!(
+                "BEGIN;
+                 INSERT INTO {name}.orders VALUES ({order}, 'steady-{step}');
+                 UPDATE {name}.items SET status = 'steady-{step}' WHERE id % 50 = {slot};
+                 INSERT INTO {name}.items VALUES ({item}, 'steady-{step}');
+                 DELETE FROM {name}.items WHERE id = {gone};
+                 COMMIT",
+                order = 1_000 + step,
+                slot = step % 50,
+                item = 100_000 + step,
+                gone = 3_000 + step,
+            ))
+            .await
+            .unwrap();
+            written.lock().unwrap().push(Instant::now());
+            step += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+}
+
+/// Tables added to and removed from a running daemon's configuration apply
+/// without a restart: capture reconnects in place, an added table is copied
+/// beside capture and then matches its source exactly, and a removed table's
+/// target keeps its rows while its changes stop holding the slot. The other
+/// table keeps publishing throughout. A removed table cannot be added again
+/// without a resync, live or after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FLOW_POSTGRES_URL"]
+async fn live_reload_adds_and_removes_tables_without_a_restart() {
+    let url = std::env::var("FLOW_POSTGRES_URL").expect("FLOW_POSTGRES_URL");
+    let (sql, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let sql_task = tokio::spawn(connection);
+    let seed = "INSERT INTO {name}.items
+                    SELECT id, repeat('item-', 30) || id FROM generate_series(2, 30000) id;";
+    with_source(
+        &url,
+        &sql,
+        "reload",
+        seed,
+        |_| {},
+        |config, name| {
+            let (sql, url) = (&sql, &url);
+            async move {
+                let both = config.tables.clone();
+                let mut original = config.clone();
+                original.tables.truncate(1);
+                crate::bootstrap::initialize(original.clone())
+                    .await
+                    .unwrap();
+                let (writer, writer_connection) =
+                    tokio_postgres::connect(url, NoTls).await.unwrap();
+                let writer_task = tokio::spawn(writer_connection);
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let (config, both, name) = (&config, &both, &name);
+                run_reloading(&original, |reload| async move {
+                    until("orders publish", || async {
+                        published_rows(name, "orders").await == 1
+                    })
+                    .await;
+                    let writes = steady_writes(writer, name.clone(), stop.clone(), written.clone());
+                    // Add items while both tables change; sample how far orders trails.
+                    reload.send_replace(both.clone());
+                    let started = Instant::now();
+                    let mut worst_lag = Duration::ZERO;
+                    while !reports(config, "items")
+                        || published_values(name, "items").await.len() < 25_000
+                    {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(120),
+                            "items was not added"
+                        );
+                        let visible = published_rows(name, "orders").await.saturating_sub(1);
+                        if let Some(oldest) = written.lock().unwrap().get(visible) {
+                            worst_lag = worst_lag.max(oldest.elapsed());
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    println!(
+                        "RELOAD_ADD copy_seconds={:.1} orders_worst_lag={:.2}s",
+                        started.elapsed().as_secs_f64(),
+                        worst_lag.as_secs_f64()
+                    );
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    writes.await.unwrap();
+                    for table in ["orders", "items"] {
+                        until(
+                            &format!("{table} matches its source after the addition"),
+                            || async {
+                                published_values(name, table).await
+                                    == source_values(sql, name, table).await
+                            },
+                        )
+                        .await;
+                    }
+                    assert!(
+                        blocked_tables(config).is_empty(),
+                        "{:?}",
+                        blocked_tables(config)
+                    );
+
+                    // Remove orders: it stops publishing and stops holding the slot.
+                    reload.send_replace(both[1..].to_vec());
+                    until("orders retires", || async { !reports(config, "orders") }).await;
+                    let frozen = published_values(name, "orders").await;
+                    let mark = current(sql).await;
+                    sql.batch_execute(&format!(
+                        "INSERT INTO {name}.orders VALUES (90000, 'after-removal');
+                     UPDATE {name}.items SET status = 'after-removal' WHERE id % 7 = 0"
+                    ))
+                    .await
+                    .unwrap();
+                    until("items keeps publishing after the removal", || async {
+                        published_values(name, "items").await
+                            == source_values(sql, name, "items").await
+                    })
+                    .await;
+                    until("the slot advances past orders' changes", || async {
+                        confirmed(sql, name).await > mark
+                    })
+                    .await;
+                    assert_eq!(published_values(name, "orders").await, frozen);
+                    assert!(
+                        blocked_tables(config).is_empty(),
+                        "{:?}",
+                        blocked_tables(config)
+                    );
+
+                    // Adding it again is refused; items is unaffected.
+                    reload.send_replace(both.clone());
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    assert!(!reports(config, "orders"));
+                    sql.batch_execute(&format!(
+                        "UPDATE {name}.items SET status = 'refused' WHERE id % 11 = 0"
+                    ))
+                    .await
+                    .unwrap();
+                    until("items publishes after a refused reload", || async {
+                        published_values(name, "items").await
+                            == source_values(sql, name, "items").await
+                    })
+                    .await;
+                })
+                .await;
+                drop(writer_task);
+
+                // After a restart, items is an ordinary table and orders stays removed.
+                let mut remaining = config.clone();
+                remaining.tables = both[1..].to_vec();
+                run_until_with(&remaining, true, async {
+                    sql.batch_execute(&format!(
+                        "UPDATE {name}.items SET status = 'restarted' WHERE id % 13 = 0"
+                    ))
+                    .await
+                    .unwrap();
+                    until("items matches after a restart", || async {
+                        published_values(name, "items").await
+                            == source_values(sql, name, "items").await
+                    })
+                    .await;
+                    assert!(!reports(config, "orders"));
+                })
+                .await;
+                let error = crate::runtime::run(config.clone(), true).await.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("adding it again requires a resync"),
+                    "{error:#}"
+                );
+            }
+        },
+    )
+    .await;
+    drop(sql);
+    sql_task.await.unwrap().unwrap();
+}
+
+/// A table removed from the configuration while the daemon was stopped
+/// retires on the next start: its unpublished changes settle, the slot
+/// advances past them, its target keeps what it published, and the other
+/// table keeps publishing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FLOW_POSTGRES_URL"]
+async fn live_table_removed_while_stopped_retires_on_start() {
+    let url = std::env::var("FLOW_POSTGRES_URL").expect("FLOW_POSTGRES_URL");
+    let (sql, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let sql_task = tokio::spawn(connection);
+    with_source(&url, &sql, "removed_stopped", "", |_| {}, |config, name| {
+        let sql = &sql;
+        async move {
+            crate::bootstrap::initialize(config.clone()).await.unwrap();
+            run_until(&config, async {
+                sql.batch_execute(&format!(
+                    "INSERT INTO {name}.orders VALUES (2, 'before'); INSERT INTO {name}.items VALUES (2, 'before')"
+                ))
+                .await
+                .unwrap();
+                until("both tables publish", || async {
+                    published_values(&name, "orders").await == source_values(sql, &name, "orders").await
+                        && published_values(&name, "items").await == source_values(sql, &name, "items").await
+                })
+                .await;
+            })
+            .await;
+            let frozen = published_values(&name, "orders").await;
+            // Changes committed while stopped, some unpublished at removal.
+            sql.batch_execute(&format!(
+                "BEGIN; INSERT INTO {name}.orders VALUES (3, 'stopped'); INSERT INTO {name}.items VALUES (3, 'stopped'); COMMIT;
+                 INSERT INTO {name}.orders VALUES (4, 'stopped')"
+            ))
+            .await
+            .unwrap();
+            let mark = current(sql).await;
+            let mut remaining = config.clone();
+            remaining.tables.remove(0);
+            run_until(&remaining, async {
+                until("items publishes after the removal", || async {
+                    published_values(&name, "items").await == source_values(sql, &name, "items").await
+                })
+                .await;
+                until("the slot advances past the removed table", || async {
+                    confirmed(sql, &name).await > mark
+                })
+                .await;
+                assert!(!reports(&remaining, "orders"));
+                assert!(blocked_tables(&remaining).is_empty(), "{:?}", blocked_tables(&remaining));
+            })
+            .await;
+            assert_eq!(published_values(&name, "orders").await, frozen);
+        }
+    })
+    .await;
+    drop(sql);
+    sql_task.await.unwrap().unwrap();
+}
+
+/// Reloads that cannot apply leave the running tables unchanged, and later
+/// valid reloads still apply: a changed setting of a kept table, a table
+/// outside the publication, and a table removed while its copy runs or
+/// before it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FLOW_POSTGRES_URL"]
+async fn live_reload_refusals_and_removals_during_copies() {
+    let url = std::env::var("FLOW_POSTGRES_URL").expect("FLOW_POSTGRES_URL");
+    let (sql, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let sql_task = tokio::spawn(connection);
+    let seed = "INSERT INTO {name}.items
+                    SELECT id, repeat('item-', 30) || id FROM generate_series(2, 200000) id;
+                CREATE TABLE {name}.extra (id bigint PRIMARY KEY, status text);
+                INSERT INTO {name}.extra SELECT id, 'extra-' || id FROM generate_series(1, 500) id;
+                CREATE TABLE {name}.later (id bigint PRIMARY KEY, status text);
+                INSERT INTO {name}.later VALUES (1, 'later');";
+    with_source(&url, &sql, "reload_edges", seed, |_| {}, |config, name| {
+        let sql = &sql;
+        async move {
+            let both = config.tables.clone();
+            let configured = |table: &str| {
+                let mut configured = both[0].clone();
+                configured.source_table = table.into();
+                configured.target_table = table.into();
+                configured
+            };
+            let mut original = config.clone();
+            original.tables.truncate(1);
+            crate::bootstrap::initialize(original.clone()).await.unwrap();
+            let both = &both;
+            run_reloading(&original, |reload| async move {
+                let orders_progress = |value: &str| {
+                    let value = value.to_owned();
+                    let name = name.clone();
+                    async move {
+                        sql.batch_execute(&format!("UPDATE {name}.orders SET status = '{value}'"))
+                            .await
+                            .unwrap();
+                        until(&format!("orders publishes {value}"), || async {
+                            published_values(&name, "orders").await == source_values(sql, &name, "orders").await
+                        })
+                        .await;
+                    }
+                };
+                orders_progress("start").await;
+
+                // A changed setting of a kept table needs a restart.
+                let mut changed = both[..1].to_vec();
+                changed[0].priority = flow_coordinator::Priority::Efficient;
+                reload.send_replace(changed);
+                orders_progress("after-changed-setting").await;
+
+                // A table outside the publication is refused until it is published.
+                let mut extra = both[..1].to_vec();
+                extra.push(configured("extra"));
+                reload.send_replace(extra.clone());
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(!reports(&config, "extra"));
+                orders_progress("after-unpublished").await;
+                sql.batch_execute(&format!("ALTER PUBLICATION {name} ADD TABLE {name}.extra"))
+                    .await
+                    .unwrap();
+                reload.send_replace(extra.clone());
+                until("extra matches its source", || async {
+                    reports(&config, "extra")
+                        && published_values(&name, "extra").await == source_values(sql, &name, "extra").await
+                })
+                .await;
+
+                // items is removed while its large copy runs, and later before
+                // its copy could start; it retires either way.
+                let mut with_items = extra.clone();
+                with_items.push(both[1].clone());
+                reload.send_replace(with_items);
+                until("items starts copying", || async {
+                    status(&config)["copying_tables"].as_array().is_some_and(|tables| !tables.is_empty())
+                })
+                .await;
+                reload.send_replace(extra.clone());
+                until("items retires", || async {
+                    !reports(&config, "items")
+                        && status(&config)["copying_tables"].as_array().is_none_or(|tables| tables.is_empty())
+                })
+                .await;
+                orders_progress("after-removed-copy").await;
+                sql.batch_execute(&format!("ALTER PUBLICATION {name} ADD TABLE {name}.later"))
+                    .await
+                    .unwrap();
+                let mut with_later = extra.clone();
+                with_later.push(configured("later"));
+                // Removed as soon as it is registered, likely before its copy starts.
+                reload.send_replace(with_later);
+                until("later is registered", || async { reports(&config, "later") }).await;
+                reload.send_replace(extra.clone());
+                until("later retires", || async { !reports(&config, "later") }).await;
+                assert!(blocked_tables(&config).is_empty(), "{:?}", blocked_tables(&config));
+                let mark = current(sql).await;
+                sql.batch_execute(&format!(
+                    "UPDATE {name}.items SET status = 'gone' WHERE id < 100; UPDATE {name}.later SET status = 'gone'"
+                ))
+                .await
+                .unwrap();
+                orders_progress("end").await;
+                until("removed tables never hold the slot", || async { confirmed(sql, &name).await > mark }).await;
+            })
+            .await;
+        }
+    })
+    .await;
+    drop(sql);
+    sql_task.await.unwrap().unwrap();
+}
+
+/// Stopping the daemon at any point after a live reload loses nothing: the
+/// next start, with the reloaded configuration as a supervisor would have
+/// written it, finishes the addition or the removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FLOW_POSTGRES_URL"]
+async fn live_reload_survives_interruptions() {
+    let url = std::env::var("FLOW_POSTGRES_URL").expect("FLOW_POSTGRES_URL");
+    let (sql, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let sql_task = tokio::spawn(connection);
+    let seed = "INSERT INTO {name}.items
+                    SELECT id, repeat('item-', 30) || id FROM generate_series(2, 40000) id;";
+    for millis in [0u64, 60, 200, 450, 900, 2000] {
+        with_source(&url, &sql, "reload_interrupted", seed, |_| {}, |config, name| {
+            let sql = &sql;
+            async move {
+                let mut original = config.clone();
+                original.tables.truncate(1);
+                let mut items_only = config.clone();
+                items_only.tables.remove(0);
+                crate::bootstrap::initialize(original.clone()).await.unwrap();
+                // Run `from`, reload to `to` once `ready`, and stop
+                // `millis` later, while writes continue.
+                let interrupted = |from: Config, to: Vec<crate::config::Table>, ready: &'static str, phase: i64| {
+                    let name = name.clone();
+                    async move {
+                        let (reload, reloads) = tokio::sync::watch::channel(from.tables.clone());
+                        let daemon = crate::runtime::run_with_reloads(from.clone(), true, reloads);
+                        tokio::pin!(daemon);
+                        tokio::select! {
+                            result = &mut daemon => panic!("daemon stopped: {result:?}"),
+                            () = async {
+                                until(ready, || async { reports(&from, "orders") || reports(&from, "items") }).await;
+                                reload.send_replace(to);
+                                for step in 0..4 {
+                                    sql.batch_execute(&format!(
+                                        "BEGIN; UPDATE {name}.items SET status = 'during-{millis}-{step}' WHERE id % 9 = {step};
+                                         INSERT INTO {name}.orders VALUES ({order}, 'during'); COMMIT",
+                                        order = 1_000 + phase * 100_000 + millis as i64 * 10 + step,
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    tokio::time::sleep(Duration::from_millis(millis / 4)).await;
+                                }
+                            } => {}
+                        }
+                    }
+                };
+                interrupted(original.clone(), config.tables.clone(), "orders publishes", 0).await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                run_until_with(&config, true, async {
+                    for table in ["orders", "items"] {
+                        until(&format!("{table} converges after an interrupted addition"), || async {
+                            published_values(&name, table).await == source_values(sql, &name, table).await
+                        })
+                        .await;
+                    }
+                })
+                .await;
+                interrupted(config.clone(), items_only.tables.clone(), "both tables publish", 1).await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let frozen = published_values(&name, "orders").await;
+                run_until_with(&items_only, true, async {
+                    let mark = current(sql).await;
+                    sql.batch_execute(&format!(
+                        "INSERT INTO {name}.orders VALUES (99999, 'gone'); UPDATE {name}.items SET status = 'end' WHERE id % 5 = 0"
+                    ))
+                    .await
+                    .unwrap();
+                    until("items converges after an interrupted removal", || async {
+                        published_values(&name, "items").await == source_values(sql, &name, "items").await
+                    })
+                    .await;
+                    until("the slot advances past removed orders", || async { confirmed(sql, &name).await > mark }).await;
+                    assert!(!reports(&items_only, "orders"));
+                    assert!(blocked_tables(&items_only).is_empty(), "{:?}", blocked_tables(&items_only));
+                })
+                .await;
+                // The removed table may have published changes made before the
+                // removal took effect, but none after it.
+                assert!(!published_values(&name, "orders").await.iter().any(|(id, _)| *id == 99999));
+                assert!(frozen.len() <= published_values(&name, "orders").await.len());
+            }
+        })
+        .await;
+    }
+    drop(sql);
+    sql_task.await.unwrap().unwrap();
+}

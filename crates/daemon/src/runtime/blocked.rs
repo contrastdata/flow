@@ -167,6 +167,16 @@ impl BlockedTables {
         Ok(())
     }
 
+    /// Drop `id`'s record whatever its cause, once the table is retired.
+    pub(crate) fn forget(&mut self, id: TableId) -> Result<()> {
+        if self.records.remove(&id).is_some() {
+            self.store
+                .delete_source_transaction(&record_key(&self.prefix, id))?;
+        }
+        self.deadlines.remove(&id);
+        Ok(())
+    }
+
     /// External mutations whose grace has passed now require a resync. The
     /// durable flag is written before the caller may settle their changes.
     pub(crate) fn expire_external_grace(&mut self) -> Result<Vec<TableId>> {
@@ -256,13 +266,18 @@ fn now_ms() -> Result<u64> {
 pub(crate) const PUBLICATION_CHANGED: &str = "publication_changed";
 /// Another writer changed target rows; it requires a resync once its grace passes.
 pub(crate) const EXTERNAL_MUTATION: &str = "external_mutation";
+/// The table was removed from the configuration and retires once idle.
+pub(crate) const TABLE_REMOVED: &str = "table_removed";
 
 /// Capture latched these tables; only a resync clears them. Their tables never
 /// publish again, so their changes are settled without publication instead of
 /// holding the source acknowledgement: a resync starts from a new slot and
-/// cannot use that WAL.
+/// cannot use that WAL. A removed table never publishes again either.
 pub(crate) fn requires_resync(code: &str) -> bool {
-    matches!(code, "source_schema_incompatible" | "publication_changed")
+    matches!(
+        code,
+        "source_schema_incompatible" | "publication_changed" | TABLE_REMOVED
+    )
 }
 
 fn valid_error_code(code: &str) -> bool {
@@ -270,6 +285,7 @@ fn valid_error_code(code: &str) -> bool {
         code,
         "source_schema_incompatible"
             | "publication_changed"
+            | TABLE_REMOVED
             | "external_mutation"
             | "publication_replan"
             | "maintenance_pressure"
