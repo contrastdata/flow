@@ -7,11 +7,13 @@ Notable changes to Contrast Flow. The format follows
 configuration or on-disk state, and its entry states the upgrade path.
 
 Each release entry lists **Upgrade** notes first when an upgrade needs action.
-No release has been tagged yet; the first will be `0.1.0`.
+The first release is `0.1.0`.
 
 ## [Unreleased]
 
-This will be the initial public release, `0.1.0`.
+## [0.1.0] - 2026-12-08
+
+Initial public release.
 
 ### Upgrade
 
@@ -643,5 +645,12 @@ From earlier development builds of `main`:
   `[http]`; on shared volumes, put `state_dir` in a subdirectory.
 - A scheduled dependency audit and Dependabot run in CI, and workflow actions
   are pinned by commit.
+- `serde_json` 1.0.157. Parsing a `Value` from untrusted input could overflow
+  the stack ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)),
+  and deserializing `RawValue` from a `Map` could skip JSON validation
+  ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649)).
+- `url` 2.5.9. `Url::origin()` overflowed the stack on a deeply nested `blob:`
+  URL ([RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592)).
 
-[Unreleased]: https://github.com/contrastdata/flow/commits/main
+[Unreleased]: https://github.com/contrastdata/flow/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/contrastdata/flow/releases/tag/v0.1.0
