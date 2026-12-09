@@ -64,6 +64,17 @@ impl TableMaintenance {
             state.materialized_lsn <= materialized_lsn,
             "checkpoint is ahead of durable authority"
         );
+        if !schema.has_row_index() {
+            return advance_keyless(
+                head,
+                index,
+                table_id,
+                checkpoint_snapshot,
+                materialized_lsn,
+                materialized_schema_version,
+            )
+            .await;
+        }
         let current = SnapshotView::current_with_cache(head, &self.cache).await?;
         ensure!(
             current
@@ -308,4 +319,53 @@ impl TableMaintenance {
         .await?;
         Ok(stats)
     }
+}
+
+/// A keyless table has no row entries to catch up. Drop any that an older
+/// index kept, then record the head as an operation without deltas.
+async fn advance_keyless(
+    head: &Table,
+    index: StateStore,
+    table_id: flow_model::TableId,
+    checkpoint_snapshot: Option<i64>,
+    materialized_lsn: PgLsn,
+    materialized_schema_version: u32,
+) -> Result<CatchUpStats> {
+    let snapshot = head
+        .metadata()
+        .current_snapshot()
+        .map(|snapshot| (snapshot.snapshot_id(), snapshot.sequence_number()));
+    blocking(move || {
+        index.clear_table_rows(&table_id)?;
+        let Some((snapshot_id, sequence)) =
+            snapshot.filter(|(id, _)| Some(*id) != checkpoint_snapshot)
+        else {
+            ensure!(
+                snapshot.is_some() || checkpoint_snapshot.is_none(),
+                "catalog head lost its snapshot"
+            );
+            index.complete_noop(&table_id, materialized_lsn, materialized_schema_version)?;
+            return Ok(());
+        };
+        let id = OperationId(format!("catch-up-keyless-{}", uuid::Uuid::new_v4()));
+        index.prepare(
+            PreparedOperation {
+                id: id.clone(),
+                table_id,
+                kind: OperationKind::Rebuild,
+                base_snapshot_id: checkpoint_snapshot,
+                last_lsn: materialized_lsn,
+                schema_version: materialized_schema_version,
+                artifacts: Vec::new(),
+                payload: Vec::new(),
+            },
+            [],
+        )?;
+        index.mark_committed(&id, snapshot_id, sequence)?;
+        index.apply_committed(&id)?;
+        index.forget_applied(&id)?;
+        Ok(())
+    })
+    .await?;
+    Ok(CatchUpStats::default())
 }

@@ -504,7 +504,7 @@ impl Harness {
         let head = self.head().await;
         self.work
             .maintenance
-            .inventory(&head, self.schema.table_id)
+            .inventory(&head, &self.schema)
             .await
             .unwrap()
             .files
@@ -555,7 +555,7 @@ impl Harness {
         let files = self
             .work
             .maintenance
-            .inventory(&head, self.schema.table_id)
+            .inventory(&head, &self.schema)
             .await
             .unwrap()
             .files

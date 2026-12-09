@@ -34,10 +34,7 @@ async fn shared_deletes_preserve_sequences_density_history_and_recover_lost_resp
         .into_iter()
         .collect::<Vec<_>>();
     let maintenance = f.maintenance();
-    let density = maintenance
-        .inventory(&f.head, f.schema.table_id)
-        .await
-        .unwrap();
+    let density = maintenance.inventory(&f.head, &f.schema).await.unwrap();
     assert_eq!(
         density
             .files
@@ -207,10 +204,7 @@ async fn shared_deletes_preserve_sequences_density_history_and_recover_lost_resp
         historical_rows.extend(rows_from_batch(&f.schema, &batch).unwrap());
     }
     assert_eq!(sorted(historical_rows), f.expected);
-    let density = maintenance
-        .inventory(&committed, f.schema.table_id)
-        .await
-        .unwrap();
+    let density = maintenance.inventory(&committed, &f.schema).await.unwrap();
     for file in &density.files {
         assert_eq!(
             file.deleted_rows,
@@ -649,10 +643,7 @@ async fn l0_rewrite_preserves_base_and_residuals_through_lost_response_and_index
             "retained pre-rewrite snapshot changed"
         );
         let maintenance = f.maintenance();
-        let inventory = maintenance
-            .inventory(&committed, f.schema.table_id)
-            .await
-            .unwrap();
+        let inventory = maintenance.inventory(&committed, &f.schema).await.unwrap();
         for file in &inventory.files {
             assert_eq!(
                 file.deleted_rows,
@@ -774,10 +765,7 @@ async fn dependency_repair_unblocks_bounded_data_rewrite_without_changing_rows_o
         WriterConfig::default(),
     )
     .unwrap();
-    let inventory = maintenance
-        .inventory(&f.head, f.schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance.inventory(&f.head, &f.schema).await.unwrap();
     assert_eq!(
         policy.plan(
             before.snapshot_id.unwrap(),
@@ -920,10 +908,7 @@ async fn dependency_repair_unblocks_bounded_data_rewrite_without_changing_rows_o
         f.expected
     );
     assert_eq!(sorted(scan(&f.head, &f.schema).await.unwrap()), f.expected);
-    let inventory = maintenance
-        .inventory(&repaired, f.schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance.inventory(&repaired, &f.schema).await.unwrap();
     assert_eq!(
         inventory
             .files
@@ -1080,10 +1065,7 @@ async fn ordinary_consolidation_preserves_locality_after_restart() {
         WriterConfig::default(),
     )
     .unwrap();
-    let inventory = maintenance
-        .inventory(&f.head, f.schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance.inventory(&f.head, &f.schema).await.unwrap();
     let plan = policy
         .plan(
             localized.snapshot_id.unwrap(),
@@ -1252,10 +1234,7 @@ async fn repair_checks_alternate_targets_inputs_and_exhaustion_without_repeating
             WriterConfig::default(),
         )
         .unwrap();
-        let inventory = maintenance
-            .inventory(&f.head, f.schema.table_id)
-            .await
-            .unwrap();
+        let inventory = maintenance.inventory(&f.head, &f.schema).await.unwrap();
         assert_eq!(
             policy.plan(
                 before.snapshot_id.unwrap(),
@@ -1345,10 +1324,7 @@ async fn repair_checks_alternate_targets_inputs_and_exhaustion_without_repeating
             assert_eq!(head.metadata().current_snapshot_id(), before.snapshot_id);
             assert_eq!(after.live_files, before.live_files);
         } else {
-            let inventory = maintenance
-                .inventory(&head, f.schema.table_id)
-                .await
-                .unwrap();
+            let inventory = maintenance.inventory(&head, &f.schema).await.unwrap();
             let plan = policy
                 .plan(
                     after.snapshot_id.unwrap(),
@@ -1503,10 +1479,7 @@ async fn byte_failed_target_does_not_exhaust_a_shared_delete_input() {
         "the second target must remain eligible after the first output exceeds its byte budget"
     );
     let repaired = f.catalog.load_table(f.head.identifier()).await.unwrap();
-    let inventory = maintenance
-        .inventory(&repaired, f.schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance.inventory(&repaired, &f.schema).await.unwrap();
     let plan = policy
         .plan(
             repaired.metadata().current_snapshot_id().unwrap(),
@@ -1690,7 +1663,7 @@ async fn repeated_updates_past_the_hard_delete_limit_recover_by_consolidation() 
         index.forget_applied(&operation.id).unwrap();
         head = catalog.load_table(head.identifier()).await.unwrap();
 
-        let inventory = maintenance.inventory(&head, schema.table_id).await.unwrap();
+        let inventory = maintenance.inventory(&head, &schema).await.unwrap();
         let debt = &inventory.debt;
         if debt.pressure != PublicationPressure::Pause {
             continue;
@@ -1762,7 +1735,7 @@ async fn repeated_updates_past_the_hard_delete_limit_recover_by_consolidation() 
         assert!(index.pending_operations().unwrap().is_empty());
         // The consolidated files are counted once; the table leaves hard
         // pressure instead of immediately re-entering it.
-        let inventory = maintenance.inventory(&head, schema.table_id).await.unwrap();
+        let inventory = maintenance.inventory(&head, &schema).await.unwrap();
         assert!(inventory.delete_file_count < deletes_before);
         assert!(inventory.delete_file_count < policy.delete_files_soft);
         assert_eq!(
@@ -1787,7 +1760,7 @@ async fn repeated_updates_past_the_hard_delete_limit_recover_by_consolidation() 
 
     // Remaining soft debt is dense hot L0 output. Data maintenance reclaims it
     // without selecting the mostly-live base.
-    let inventory = maintenance.inventory(&head, schema.table_id).await.unwrap();
+    let inventory = maintenance.inventory(&head, &schema).await.unwrap();
     let base_candidate = inventory.files.iter().find(|file| file.id == base).unwrap();
     assert_eq!(base_candidate.level, Level::L2);
     assert!(!policy.needs_delete_reclamation(base_candidate));
@@ -2131,7 +2104,7 @@ impl Skewed {
         }
         // Indexed live counts never exceed physical rows.
         self.maintenance
-            .inventory(&self.head, self.schema.table_id)
+            .inventory(&self.head, &self.schema)
             .await
             .unwrap();
         assert!(self.index.pending_operations().unwrap().is_empty());
@@ -2144,7 +2117,7 @@ impl Skewed {
             self.epoch().await;
             let inventory = self
                 .maintenance
-                .inventory(&self.head, self.schema.table_id)
+                .inventory(&self.head, &self.schema)
                 .await
                 .unwrap();
             if !self.policy.consolidates_delete_debt(&inventory.debt) {
@@ -2156,7 +2129,7 @@ impl Skewed {
                 .expect("due delete-file count debt is consolidated");
             let inventory = self
                 .maintenance
-                .inventory(&self.head, self.schema.table_id)
+                .inventory(&self.head, &self.schema)
                 .await
                 .unwrap();
             assert!(!self.policy.consolidates_delete_debt(&inventory.debt));
@@ -2227,7 +2200,7 @@ async fn per_target_inputs_leave_no_residual_and_shared_residuals_stay_per_targe
     // Pay any remaining shared files first.
     if table
         .maintenance
-        .inventory(&table.head, table.schema.table_id)
+        .inventory(&table.head, &table.schema)
         .await
         .unwrap()
         .debt
@@ -2350,7 +2323,7 @@ async fn per_target_budget_merges_the_smallest_full_size_files_without_shared_in
     table.run(40).await;
     if table
         .maintenance
-        .inventory(&table.head, table.schema.table_id)
+        .inventory(&table.head, &table.schema)
         .await
         .unwrap()
         .debt
@@ -2387,7 +2360,7 @@ async fn per_target_budget_merges_the_smallest_full_size_files_without_shared_in
     )
     .unwrap();
     let inventory = maintenance
-        .inventory(&table.head, table.schema.table_id)
+        .inventory(&table.head, &table.schema)
         .await
         .unwrap();
     // Only the pooled L0 range is shared.
@@ -2435,7 +2408,7 @@ async fn per_target_budget_merges_the_smallest_full_size_files_without_shared_in
             .all(|entry| after.single_target(entry).is_some())
     );
     let inventory = maintenance
-        .inventory(&table.head, table.schema.table_id)
+        .inventory(&table.head, &table.schema)
         .await
         .unwrap();
     assert!(!policy.over_target_budget(&inventory.debt));
@@ -2721,7 +2694,7 @@ impl ZipfTable {
         let view = SnapshotView::current(&self.head).await.unwrap();
         let files = self
             .maintenance
-            .inventory(&self.head, self.schema.table_id)
+            .inventory(&self.head, &self.schema)
             .await
             .unwrap()
             .files
@@ -2768,7 +2741,7 @@ impl ZipfTable {
         for _ in 0..3 {
             let inventory = self
                 .maintenance
-                .inventory(&self.head, self.schema.table_id)
+                .inventory(&self.head, &self.schema)
                 .await
                 .unwrap();
             if inventory.debt.pressure == flow_compactor::PublicationPressure::Healthy {
@@ -2858,7 +2831,7 @@ impl ZipfTable {
             );
         }
         self.maintenance
-            .inventory(&self.head, self.schema.table_id)
+            .inventory(&self.head, &self.schema)
             .await
             .unwrap();
         assert!(self.index.pending_operations().unwrap().is_empty());

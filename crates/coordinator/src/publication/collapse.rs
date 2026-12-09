@@ -8,19 +8,23 @@
 //! epoch's leading transactions while the table's previous epoch is still
 //! publishing; [`collapse_epoch_prefolded`] continues it and binds against the
 //! index with every check a cold collapse makes.
+//!
+//! Keyless tables have no row index: their inserts cannot cancel, so nothing
+//! is folded. Publication replays their rows from the journal in source order.
 
 use super::ReplanRequired;
 use anyhow::{Result, ensure};
 use bincode::Options;
 use flow_iceberg_ext::CommitBase;
-use flow_ingress_journal::ChunkReader;
+use flow_ingress_journal::{ChunkReader, ReplayCursor};
 use flow_materializer::iceberg_schema;
 use flow_model::{
     Mutation, MutationKind, OperationId, PgLsn, PrimaryKey, SourceId, SourceTransaction, TableId,
     TableSchema,
 };
 use flow_state_store::{
-    Bound, BufferResult, Change, CollapseBuffer, MemoryRows, StateStore, TableState,
+    Bound, BufferResult, Change, CollapseBuffer, CollapsedMutation, MemoryRows, StateStore,
+    TableState,
 };
 use iceberg::table::Table;
 
@@ -146,9 +150,9 @@ pub struct Prefold {
 
 impl Prefold {
     /// None where a cold collapse would not fold in memory: keyless tables
-    /// derive keys from the epoch's identity, and a zero budget selects disk.
+    /// fold nothing, and a zero budget selects disk.
     pub fn new(source: SourceId, schema: TableSchema, limits: CollapseLimits) -> Option<Self> {
-        (!schema.primary_key.is_empty() && limits.memory_bytes > 0).then(|| Self {
+        (schema.has_row_index() && limits.memory_bytes > 0).then(|| Self {
             source,
             buffer: CollapseBuffer::new(schema.table_id, limits.memory_bytes),
             schema,
@@ -201,10 +205,9 @@ impl Prefold {
         let buffer = &mut self.buffer;
         let replayed = replay_epoch(
             store,
-            journal,
+            &mut journal.replay_cursor(),
             &self.schema,
             table,
-            None,
             transactions,
             limits,
             &mut self.state,
@@ -250,6 +253,72 @@ impl Prefold {
 pub(super) enum CollapsedRows {
     Memory(MemoryRows),
     Disk,
+    Journal(JournalRows),
+}
+
+/// A keyless epoch's inserts, replayed from the journal when published. The
+/// journal retains them until the epoch's transactions complete.
+pub(super) struct JournalRows {
+    store: StateStore,
+    replay: ReplayCursor,
+    schema: TableSchema,
+    transactions: Vec<SourceTransaction>,
+}
+
+impl JournalRows {
+    /// Decode the rows on a blocking thread, in batches within the given limits.
+    pub(super) fn stream(
+        self,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> tokio::sync::mpsc::Receiver<Result<Vec<CollapsedMutation>>> {
+        let (send, receive) = tokio::sync::mpsc::channel(2);
+        tokio::task::spawn_blocking(move || {
+            let Self {
+                store,
+                mut replay,
+                schema,
+                transactions,
+            } = self;
+            let limits = CollapseLimits {
+                batch_rows: max_rows,
+                batch_bytes: max_bytes,
+                memory_bytes: 0,
+            };
+            let result = replay_epoch(
+                &store,
+                &mut replay,
+                &schema,
+                schema.table_id,
+                &transactions,
+                limits,
+                &mut ReplayState::default(),
+                |changes| {
+                    let batch = changes
+                        .drain(..)
+                        .map(|(table_id, key, change)| match change {
+                            Change::Insert(row) => Ok(CollapsedMutation {
+                                table_id,
+                                key,
+                                original: None,
+                                row: Some(row),
+                            }),
+                            _ => Err(anyhow::anyhow!("keyless table change is not an insert")),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    // A closed receiver abandoned the publication; stop reading.
+                    Ok(match send.blocking_send(Ok(batch)) {
+                        Ok(()) => BufferResult::Ready(()),
+                        Err(_) => BufferResult::CapacityExceeded,
+                    })
+                },
+            );
+            if let Err(error) = result {
+                let _ = send.blocking_send(Err(error));
+            }
+        });
+        receive
+    }
 }
 
 /// Collapse the current immutable source prefix on a blocking table actor.
@@ -322,6 +391,35 @@ pub fn collapse_epoch_prefolded(
     }
     // Output position deletes use this prefix even when the input stays in memory.
     store.discard_transaction(&epoch.id.0)?;
+    if !schema.has_row_index() {
+        // Indexes written before keyless tables stopped being indexed still
+        // hold their rows. Nothing reads them; drop them while unfenced.
+        if store.clear_table_rows(&epoch.table)? {
+            tracing::info!(
+                event = "keyless_index_rows_cleared",
+                table_id = epoch.table.0,
+                "removed row index entries of a keyless table"
+            );
+        }
+        if store.table_state(&epoch.table)? != indexed {
+            return Err(ReplanRequired.into());
+        }
+        return Ok(CollapsedEpoch {
+            epoch: epoch.clone(),
+            schema: schema.clone(),
+            base,
+            indexed,
+            rows: CollapsedRows::Journal(JournalRows {
+                store: store.clone(),
+                replay: journal.replay_cursor(),
+                schema: schema.clone(),
+                transactions: transactions.to_vec(),
+            }),
+            mode: "journal",
+            memory_peak_bytes: None,
+            prefolded_transactions: 0,
+        });
+    }
     // Initial snapshots are copied into the spool directly; everything else folds
     // in memory first and spills only if it outgrows the budget.
     let mut mode = if limits.memory_bytes == 0 {
@@ -353,10 +451,9 @@ pub fn collapse_epoch_prefolded(
         let mut buffer = Some(buffer);
         replay_epoch(
             store,
-            journal,
+            &mut journal.replay_cursor(),
             schema,
             epoch.table,
-            Some(&epoch.id),
             &transactions[prefolded_transactions..],
             limits,
             &mut state,
@@ -397,10 +494,9 @@ pub fn collapse_epoch_prefolded(
     } else {
         replay_epoch(
             store,
-            journal,
+            &mut journal.replay_cursor(),
             schema,
             epoch.table,
-            Some(&epoch.id),
             transactions,
             limits,
             &mut ReplayState::default(),
@@ -436,15 +532,14 @@ pub fn collapse_epoch_prefolded(
     })
 }
 
-/// Fold `transactions` for `table`, continuing `state`. Keyless inserts take
-/// their keys from `epoch` and its mutation ordinal.
+/// Fold `transactions` for `table`, continuing `state`. Keyless inserts have
+/// no key: nothing looks them up.
 #[allow(clippy::too_many_arguments)]
 fn replay_epoch(
     store: &StateStore,
-    journal: &impl ChunkReader,
+    replay: &mut ReplayCursor,
     schema: &TableSchema,
     table: TableId,
-    epoch: Option<&OperationId>,
     transactions: &[SourceTransaction],
     limits: CollapseLimits,
     state: &mut ReplayState,
@@ -454,7 +549,6 @@ fn replay_epoch(
     let mut buffered_bytes = 0usize;
     let ReplayState { ordinal } = state;
     let mut historical_schema: Option<TableSchema> = None;
-    let mut replay = journal.replay_cursor();
     for txn in transactions {
         let first_ordinal = *ordinal;
         let affected: std::collections::BTreeSet<_> = txn.affected_tables.iter().copied().collect();
@@ -527,16 +621,11 @@ fn replay_epoch(
                     }
                     MutationKind::Insert { row } => {
                         let row = project(row)?;
-                        let key = if schema.primary_key.is_empty() {
-                            ensure!(schema.append_only, "mutable table has no key");
-                            let epoch = epoch.ok_or_else(|| {
-                                anyhow::anyhow!("a keyless insert needs its epoch's identity")
-                            })?;
-                            let mut key = epoch.0.as_bytes().to_vec();
-                            key.extend(ordinal.to_be_bytes());
-                            PrimaryKey(key)
-                        } else {
+                        let key = if schema.has_row_index() {
                             schema.encode_key(&row)?
+                        } else {
+                            ensure!(schema.append_only, "mutable table has no key");
+                            PrimaryKey(Vec::new())
                         };
                         ((key, Change::Insert(row)), None)
                     }

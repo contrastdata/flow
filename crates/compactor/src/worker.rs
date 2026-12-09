@@ -304,7 +304,7 @@ pub async fn build_data(
     // one input open at a time. Other sorted inputs are merged when the plan
     // allows it, the remap is lazy and the inputs fit the merge's memory.
     let sort = TableSort::of_table(&schema, table.metadata());
-    let lazy_remap = plan.lazy_index_remap && !schema.primary_key.is_empty();
+    let lazy_remap = plan.lazy_index_remap && schema.has_row_index();
     let (scan_order, mut layout) = match key_order(&view, &plan.input_files, &schema, sort.spec())?
     {
         Some(order) => (order, RewriteLayout::KeyOrder),
@@ -447,15 +447,8 @@ pub async fn build_data(
         };
         writer = writer.with_sort(spec, mode)?;
     }
-    let mut reverse_file = None;
-    type ReverseRows<'a> = Box<
-        dyn Iterator<Item = flow_state_store::Result<(u64, flow_model::PrimaryKey)>> + Send + 'a,
-    >;
-    let mut reverse_rows: Option<ReverseRows<'_>> = None;
     let mut mapped_rows = 0u64;
-    // Keyless tables rely on exact reverse scans of every input file.
-    let mut lazy = (plan.lazy_index_remap && !schema.primary_key.is_empty())
-        .then(std::collections::BTreeMap::<FileId, FileRemap>::new);
+    let mut lazy = lazy_remap.then(std::collections::BTreeMap::<FileId, FileRemap>::new);
     let output_sequence = table
         .metadata()
         .current_snapshot()
@@ -474,7 +467,7 @@ pub async fn build_data(
                 match inputs[input].next().await? {
                     Some(live) => {
                         let VerifiedInput { fingerprints, .. } =
-                            verify_inputs(&schema, live_index, &live, None)?;
+                            verify_inputs(&schema, live_index, &live)?;
                         merge.push(input, MergeBatch { live, fingerprints })?;
                     }
                     None => merge.finish(input),
@@ -523,41 +516,26 @@ pub async fn build_data(
             Some(cancelled),
             async |live| {
                 let rows = live.batch.num_rows();
-                let keys = if schema.primary_key.is_empty() {
+                if !schema.has_row_index() {
                     ensure!(schema.append_only, "mutable compaction requires a key");
-                    if reverse_file.as_ref() != Some(&live.file_id) {
-                        if let Some(rows) = &mut reverse_rows {
-                            ensure!(
-                                rows.next().transpose()?.is_none(),
-                                "unconsumed reverse rows in compaction input"
-                            );
-                        }
-                        reverse_file = Some(live.file_id.clone());
-                        reverse_rows = Some(Box::new(
-                            live_index.file_rows(&schema.table_id, &live.file_id),
-                        ));
-                    }
-                    let mut keys = Vec::with_capacity(rows);
-                    let rows = reverse_rows.as_mut().expect("reverse iterator initialized");
-                    for position in &live.positions {
-                        let Some((indexed_position, key)) = rows.next().transpose()? else {
-                            bail!("keyless compaction reverse index is incomplete");
-                        };
-                        ensure!(
-                            *position == indexed_position,
-                            "keyless compaction reverse index positions differ"
-                        );
-                        keys.push(key);
-                    }
-                    Some(keys)
-                } else {
-                    None
-                };
+                    // Keyless rows are not indexed, so nothing maps them and
+                    // their written locations are dropped.
+                    writer
+                        .write_arrow(
+                            &live.batch,
+                            live.lineage.as_deref(),
+                            &vec![[0; 16]; rows],
+                            PgLsn(0),
+                        )
+                        .await?;
+                    mapped_rows += rows as u64;
+                    return Ok(());
+                }
                 let VerifiedInput {
                     keys,
                     fingerprints,
                     originals,
-                } = verify_inputs(&schema, live_index, &live, keys)?;
+                } = verify_inputs(&schema, live_index, &live)?;
                 check_cancelled(Some(cancelled))?;
                 let written = writer
                     .write_arrow(
@@ -609,12 +587,6 @@ pub async fn build_data(
     }
     // Inputs borrow the scratch store, which the output takes.
     drop(merge_inputs);
-    if let Some(rows) = &mut reverse_rows {
-        ensure!(
-            rows.next().transpose()?.is_none(),
-            "unconsumed reverse rows in compaction input"
-        );
-    }
     stager.finish()?;
     check_cancelled(Some(cancelled))?;
     let data_files = writer.close().await?;
@@ -1191,14 +1163,10 @@ fn verify_inputs(
     schema: &TableSchema,
     live_index: &(impl RowIndex + ?Sized),
     live: &LiveColumns,
-    keys: Option<Vec<flow_model::PrimaryKey>>,
 ) -> Result<VerifiedInput> {
     let rows = live.batch.num_rows();
     let mut encoder = RowEncoder::new(schema, &live.batch)?;
-    let keys = match keys {
-        Some(keys) => keys,
-        None => (0..rows).map(|row| encoder.key(row)).collect(),
-    };
+    let keys: Vec<_> = (0..rows).map(|row| encoder.key(row)).collect();
     // A rewritten row keeps its values, so the original's fingerprint is
     // also its replacement's.
     let fingerprints: Vec<_> = (0..rows).map(|row| encoder.fingerprint(row)).collect();

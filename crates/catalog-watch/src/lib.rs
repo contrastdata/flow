@@ -9,9 +9,6 @@ use flow_state_store::{IndexDelta, OperationKind, PreparedOperation, StateStore}
 use std::collections::BTreeSet;
 use thiserror::Error;
 
-mod multiset;
-pub use multiset::match_append_only_rows;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotOperation {
     Append,

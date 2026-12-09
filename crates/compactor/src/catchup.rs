@@ -178,6 +178,12 @@ pub async fn catch_up(
     };
     let late_scan_finished = Instant::now();
 
+    // Keyless rows are never deleted or indexed: the worker mapped none of
+    // them, their live counts are zero and every output row survives.
+    ensure!(
+        schema.has_row_index() || deletes.is_empty(),
+        CatchUpRejected("keyless rewrite inputs gained deletes")
+    );
     let lazy = output.lazy_files.take();
     let mut memory_masks = None;
     let (mapping, mapping_lookup, mask_spool, mapped_rows, accepted_rows, masked_rows) =

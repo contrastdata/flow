@@ -504,7 +504,15 @@ impl TablePublisher {
                     sort_mode = Some(SortMode::Verify);
                     metrics::counter!("flow_epoch_sort_total", "result" => "disk").increment(1);
                 }
-                CollapsedBatches::Disk(self.collapsed_batches(epoch))
+                CollapsedBatches::Stream(self.collapsed_batches(epoch))
+            }
+            // Keyless rows keep their source order, like a disk collapse.
+            CollapsedRows::Journal(rows) => {
+                if sort.spec().is_some() {
+                    sort_mode = Some(SortMode::Verify);
+                    metrics::counter!("flow_epoch_sort_total", "result" => "journal").increment(1);
+                }
+                CollapsedBatches::Stream(rows.stream(self.batch_rows, self.batch_bytes))
             }
             CollapsedRows::Memory(mut rows) => {
                 if let Some(spec) = sort.spec() {
@@ -647,6 +655,10 @@ impl TablePublisher {
                 DataOutput::Batch(mutations, written) => (mutations, written),
                 DataOutput::Complete(files) => break files,
             };
+            // Keyless rows are inserts that the index does not track.
+            if !schema.has_row_index() {
+                continue;
+            }
             let mut locations = written.locations.into_iter();
             let mut deltas = Vec::with_capacity(mutations.len());
             let mut over_budget = false;
@@ -695,58 +707,65 @@ impl TablePublisher {
                 Ok(())
             }));
         };
-        let (removed_deletes, mut priors) = self
-            .merge_previous_deletes(&table, schema, epoch, &referenced)
-            .await?;
-        let targets = crate::partitioning::current_targets(&table, &self.manifest_cache).await?;
-        let mut delete_writer = DeleteWriter::new_for_version(
-            table.file_io().clone(),
-            table.metadata().location(),
-            &attempt,
-            targets,
-            writer_config.clone(),
-            table.metadata().format_version(),
-        )?;
-        // Prior deletes staged on disk must merge with the epoch's own.
-        if !deletes_spilled {
-            let store = self.store.clone();
-            let id = epoch.id.0.clone();
-            let table_id = epoch.table;
-            let batch_rows = self.batch_rows;
-            let memory = std::mem::replace(&mut deletes, EpochDeletes::new(0));
-            let (memory, spilled) = blocking(move || {
-                let mut memory = memory;
-                if store.position_deletes(&id, &table_id).next().is_none() {
-                    return Ok((memory, false));
+        // Keyless epochs only insert, so they delete no row.
+        let (delete_files, removed_deletes) = if schema.has_row_index() {
+            let (removed_deletes, mut priors) = self
+                .merge_previous_deletes(&table, schema, epoch, &referenced)
+                .await?;
+            let targets =
+                crate::partitioning::current_targets(&table, &self.manifest_cache).await?;
+            let mut delete_writer = DeleteWriter::new_for_version(
+                table.file_io().clone(),
+                table.metadata().location(),
+                &attempt,
+                targets,
+                writer_config.clone(),
+                table.metadata().format_version(),
+            )?;
+            // Prior deletes staged on disk must merge with the epoch's own.
+            if !deletes_spilled {
+                let store = self.store.clone();
+                let id = epoch.id.0.clone();
+                let table_id = epoch.table;
+                let batch_rows = self.batch_rows;
+                let memory = std::mem::replace(&mut deletes, EpochDeletes::new(0));
+                let (memory, spilled) = blocking(move || {
+                    let mut memory = memory;
+                    if store.position_deletes(&id, &table_id).next().is_none() {
+                        return Ok((memory, false));
+                    }
+                    memory.spill(&store, &id, &table_id, batch_rows)?;
+                    Ok((memory, true))
+                })
+                .await?;
+                deletes = memory;
+                deletes_spilled = spilled;
+            }
+            if deletes_spilled {
+                let mut staged = self.delete_batches(epoch);
+                while let Some(batch) = staged.recv().await.transpose()? {
+                    let write_started = Instant::now();
+                    delete_writer.write_with_priors(&batch, &mut priors).await?;
+                    delete_write += write_started.elapsed();
                 }
-                memory.spill(&store, &id, &table_id, batch_rows)?;
-                Ok((memory, true))
-            })
-            .await?;
-            deletes = memory;
-            deletes_spilled = spilled;
-        }
-        if deletes_spilled {
-            let mut staged = self.delete_batches(epoch);
-            while let Some(batch) = staged.recv().await.transpose()? {
-                let write_started = Instant::now();
-                delete_writer.write_with_priors(&batch, &mut priors).await?;
-                delete_write += write_started.elapsed();
+            } else if !deletes.is_empty() {
+                for batch in deletes.into_sorted(self.batch_rows) {
+                    let write_started = Instant::now();
+                    delete_writer.write_with_priors(&batch, &mut priors).await?;
+                    delete_write += write_started.elapsed();
+                }
             }
-        } else if !deletes.is_empty() {
-            for batch in deletes.into_sorted(self.batch_rows) {
-                let write_started = Instant::now();
-                delete_writer.write_with_priors(&batch, &mut priors).await?;
-                delete_write += write_started.elapsed();
-            }
-        }
-        ensure!(
-            priors.is_empty(),
-            "prior deletion vector has no new position for its target"
-        );
-        let write_started = Instant::now();
-        let delete_files = delete_writer.close().await?;
-        delete_write += write_started.elapsed();
+            ensure!(
+                priors.is_empty(),
+                "prior deletion vector has no new position for its target"
+            );
+            let write_started = Instant::now();
+            let delete_files = delete_writer.close().await?;
+            delete_write += write_started.elapsed();
+            (delete_files, removed_deletes)
+        } else {
+            (Vec::new(), BTreeSet::new())
+        };
         for (kind, files) in [("data", &data_files), ("delete", &delete_files)] {
             let (objects, bytes) = flow_iceberg_ext::physical_file_stats(files);
             metrics::counter!("flow_artifact_files_written_total", "table_id" => epoch.table.0.to_string(), "kind" => kind).increment(objects as u64);
@@ -1144,7 +1163,8 @@ impl TablePublisher {
 // Memory input is consumed directly. In particular it does not start the disk
 // producer or layer that producer's two queued row batches over the whole map.
 enum CollapsedBatches {
-    Disk(tokio::sync::mpsc::Receiver<Result<Vec<CollapsedMutation>>>),
+    /// Decoded on a blocking thread from the disk map or the journal.
+    Stream(tokio::sync::mpsc::Receiver<Result<Vec<CollapsedMutation>>>),
     Memory {
         rows: Box<std::iter::Peekable<MemoryRows>>,
         max_rows: usize,
@@ -1154,7 +1174,7 @@ enum CollapsedBatches {
 impl CollapsedBatches {
     async fn next(&mut self) -> Result<Option<Vec<CollapsedMutation>>> {
         match self {
-            Self::Disk(receive) => receive.recv().await.transpose(),
+            Self::Stream(receive) => receive.recv().await.transpose(),
             Self::Memory {
                 rows,
                 max_rows,

@@ -229,7 +229,7 @@ async fn verify(f: &Fixture, base: &Table, late: &Table, committed: &Table, rebu
         return;
     }
     let inventory = maintenance(f)
-        .inventory(committed, f.schema.table_id)
+        .inventory(committed, &f.schema)
         .await
         .unwrap();
     let mut live = 0;
@@ -884,10 +884,7 @@ async fn partial_catch_up_staging_remains_unpublished_across_restart() {
     cdc(&mut f, 90, vec![(16, Change::Insert(row(16)))]).await;
     let base = f.head.clone();
     let policy = compaction_policy();
-    let inventory = maintenance(&f)
-        .inventory(&base, f.schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance(&f).inventory(&base, &f.schema).await.unwrap();
     let plan = policy
         .plan(
             base.metadata().current_snapshot_id().unwrap(),
@@ -1305,10 +1302,7 @@ async fn replacement_deletes_cannot_resurrect_a_build_input_row() {
             lazy_index_remap: lazy,
             ..compaction_policy()
         };
-        let inventory = maintenance(&f)
-            .inventory(&base, f.schema.table_id)
-            .await
-            .unwrap();
+        let inventory = maintenance(&f).inventory(&base, &f.schema).await.unwrap();
         let plan = policy
             .plan(
                 base.metadata().current_snapshot_id().unwrap(),
@@ -1519,7 +1513,7 @@ async fn per_target_catch_up_writes_residuals_and_masks_per_data_file() {
     let before = SnapshotView::current(&late).await.unwrap();
     let after = SnapshotView::current(&f.head).await.unwrap();
     let full_size = per_target
-        .inventory(&f.head, f.schema.table_id)
+        .inventory(&f.head, &f.schema)
         .await
         .unwrap()
         .files
@@ -1650,7 +1644,7 @@ async fn lazy_remap_build_catches_up_and_later_cdc_targets_translated_rows() {
     f.index.materialize_remaps(&table_id).unwrap();
     assert!(!f.index.has_remaps(&table_id).unwrap());
     assert_index_exact(&f, &f.head, "lazy-audit-5").await;
-    let inventory = lazy.inventory(&f.head, table_id).await.unwrap();
+    let inventory = lazy.inventory(&f.head, &f.schema).await.unwrap();
     let mut indexed = 0;
     for file in &inventory.files {
         let rows = f

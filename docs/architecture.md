@@ -76,6 +76,15 @@ and budget, and binds it with every check of a cold collapse; otherwise it is
 dropped.
 Crash recovery always comes from the journal or the existing Prepared operation.
 
+Keyless tables are append-only and keep no row-index entries: no change can
+look their rows up. Their epochs skip the collapse map. Publication replays the
+inserts from the journal in source order, in bounded batches, and stages no
+index deltas, so an apply only advances the table state. Compaction copies their
+rows without mappings, live-row counts are the data files' record counts, and
+index rebuild and checkpoint catch-up only record the head. Indexes written by
+earlier releases still hold rows for such tables; the next epoch or checkpoint
+catch-up removes them.
+
 Replaying durable input avoids a second spill format. Memory and spill budgets
 are explicit per worker, so total resource use depends on worker concurrency.
 
@@ -101,7 +110,7 @@ required history until the worker joins or ownership moves to Prepared. See
 
 Deletion density comes from live-row counts at the exact indexed snapshot. Low-density delete fanout triggers a separate bounded delete-only rewrite with no row-index deltas. By default (`delete_debt = "consolidate"`) that rewrite runs first for all delete-file count debt, including hard pressure, and data rewrites for deletes select only files past `deleted_rows_percent`; `"current"`, which format v3 tables always use, restores count-driven data rewrites (see [local compaction](local-compaction.md)). Total delete-file count also contributes to debt, including dangling files; a fully dangling singleton can be removed with no output. The data-rewrite planner separately bounds delete inputs to 32 files, 32 MiB and one million positions by default. Exceeding a work budget preserves backpressure. A rewrite group shares one spec and partition, and its output is written in the table's default spec, split by partition; see [partitioned tables](partitioning.md). Z-order-aware compaction, distributed compaction protocols, HA and global autocompaction remain outside early scope; external compactor reconciliation remains required.
 
-Unknown snapshots are classified from physical changes, not trusted solely because their operation says `replace`. Reconciliation proves the same PK set and fingerprints before moving index entries, and verifies effective deletes on surviving files. Keyless append-only tables use a disk-backed multiset comparison that preserves duplicate multiplicities and synthetic identities. A snapshot that adds or removes rows outside `replace`, or adds equality deletes, blocks only that table (`external_mutation`). Rolling it back within `limits.external_mutation_grace_secs` resumes publication; afterwards the table requires a resync and its changes are settled without publication, so it stops holding source WAL. Other logical mutations stop publication. A full index rebuild uses standard file/deletion state and can occur after the service has been removed and later restored.
+Unknown snapshots are classified from physical changes, not trusted solely because their operation says `replace`. Reconciliation proves the same PK set and fingerprints before moving index entries, and verifies effective deletes on surviving files. Keyless tables have no index entries to move: a rewrite is accepted from manifest metadata when neither side has deletes and its removed and added data files hold the same number of rows. Their values are not compared. A snapshot that adds or removes rows outside `replace`, or adds equality deletes, blocks only that table (`external_mutation`). Rolling it back within `limits.external_mutation_grace_secs` resumes publication; afterwards the table requires a resync and its changes are settled without publication, so it stops holding source WAL. Other logical mutations stop publication. A full index rebuild uses standard file/deletion state and can occur after the service has been removed and later restored.
 
 Independent maintenance uses its own idempotency-marker namespace. The local compactor fixture exercises this boundary in a separate process with private scratch storage; it never reads the source journal or ingestion index. Generic Iceberg actions may rebase validated files, while coordinator actions additionally require their indexed base snapshot.
 

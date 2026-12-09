@@ -240,11 +240,17 @@ async fn parquet_compaction_applies_position_deletes_and_stock_reader_sees_ident
     )
     .await
     .unwrap();
-    let keyless_mappings = keyless
-        .index_deltas()
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    // A keyless table's rows are not indexed: its rewrite keeps every live
+    // row and maps none of them.
+    assert_eq!(keyless.index_deltas().unwrap().count(), 0);
+    assert_eq!(
+        keyless
+            .data_files
+            .iter()
+            .map(|file| file.record_count())
+            .sum::<u64>(),
+        7
+    );
     let output = compact(
         &deletion.table,
         schema.clone(),
@@ -264,16 +270,6 @@ async fn parquet_compaction_applies_position_deletes_and_stock_reader_sees_ident
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(mappings.len(), 7);
-    assert_eq!(
-        keyless_mappings
-            .iter()
-            .map(|delta| (&delta.key, &delta.expected))
-            .collect::<Vec<_>>(),
-        mappings
-            .iter()
-            .map(|delta| (&delta.key, &delta.expected))
-            .collect::<Vec<_>>()
-    );
     assert_eq!(
         mappings
             .iter()
@@ -562,7 +558,7 @@ async fn compaction_keeps_commit_order_and_writes_page_indexes() {
     assert!(metadata.offset_index().is_some());
 }
 
-/// The per-row path (keyless tables, or lazy remap off) joins the worker's
+/// The per-row path (lazy remap off) joins the worker's
 /// mappings, which follow commit order, with late deletes stored in path order.
 /// Late deletes on the first and last committed inputs, whose path order is
 /// reversed, must both mask their rows at catch-up and at publication.

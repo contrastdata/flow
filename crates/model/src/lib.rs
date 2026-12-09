@@ -183,6 +183,12 @@ impl TableSchema {
         }
         Ok(())
     }
+    /// Whether the row index tracks this table's rows. Only a primary key is
+    /// ever looked up: keyless tables are append-only, so their rows are never
+    /// updated, deleted or deduplicated, and the index keeps no entry for them.
+    pub fn has_row_index(&self) -> bool {
+        !self.primary_key.is_empty()
+    }
     pub fn validate_row(&self, row: &Row) -> Result<(), ModelError> {
         if row.len() != self.columns.len() {
             return Err(ModelError::InvalidRow("column count differs".into()));

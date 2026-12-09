@@ -1404,8 +1404,9 @@ async fn stale_collapse_rejects_inserts_and_noops_before_building_or_creating_fi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropped_keyless_collapse_replays_the_same_identities_after_reopen() {
-    use flow_model::PrimaryKey;
+async fn keyless_epochs_replay_the_journal_and_keep_no_row_index() {
+    use flow_model::{FileId, OperationId, PrimaryKey, RowLocation};
+    use flow_state_store::{IndexDelta, OperationKind, PreparedOperation};
     for memory_bytes in [0, 64 << 10, 8 << 20] {
         let temp = TempDir::new().unwrap();
         let store =
@@ -1446,9 +1447,11 @@ async fn dropped_keyless_collapse_replays_the_same_identities_after_reopen() {
             batch_bytes: 8 << 20,
             memory_bytes,
         };
+        // A dropped collapse leaves no state: the journal is the only input.
         let before = warehouse_files(&temp.path().join("warehouse"));
         let collapsed =
             collapse_epoch(&store, &journal, &table, &schema, &epoch, &[tx], limits()).unwrap();
+        assert_eq!(collapsed.mode(), "journal");
         assert!(store.operation(&epoch.id).unwrap().is_none());
         drop(collapsed);
         assert_eq!(warehouse_files(&temp.path().join("warehouse")), before);
@@ -1456,7 +1459,7 @@ async fn dropped_keyless_collapse_replays_the_same_identities_after_reopen() {
         drop(journal);
         let store =
             StateStore::open(temp.path().join("index"), StateStoreOptions::default()).unwrap();
-        let (journal, _) =
+        let (mut journal, _) =
             Journal::open(temp.path().join("journal"), JournalConfig::default()).unwrap();
         let transactions = journal
             .reader()
@@ -1482,11 +1485,12 @@ async fn dropped_keyless_collapse_replays_the_same_identities_after_reopen() {
             limits(),
         )
         .unwrap();
+        // Two-row materializer batches split the epoch across many writes.
         let publisher = TablePublisher::new(
             store.clone(),
             catalog.clone(),
             WriterConfig::default(),
-            128,
+            2,
             1 << 20,
         )
         .unwrap();
@@ -1497,27 +1501,90 @@ async fn dropped_keyless_collapse_replays_the_same_identities_after_reopen() {
             vec![row(7, "identical"); 300]
         );
         assert_eq!(head.metadata().snapshots().len(), 1);
-        let mut positions = std::collections::BTreeSet::new();
-        for ordinal in 0_u64..300 {
-            let mut key = epoch.id.0.as_bytes().to_vec();
-            key.extend(ordinal.to_be_bytes());
-            let location = store
-                .lookup(&schema.table_id, &PrimaryKey(key))
-                .unwrap()
-                .unwrap();
-            positions.insert((location.data_file_id.0, location.row_position));
-        }
-        assert_eq!(
-            positions.len(),
-            300,
-            "identical append-only rows retain distinct replay identities"
+        assert!(store.index_is_empty(&schema.table_id).unwrap());
+        let state = store.table_state(&schema.table_id).unwrap();
+        assert_eq!(state.materialized_lsn, PgLsn(10));
+        assert_eq!(state.snapshot_id, head.metadata().current_snapshot_id());
+
+        // An index written by an older release holds keyless rows. The next
+        // epoch removes them before it publishes.
+        let snapshot = head.metadata().current_snapshot().unwrap();
+        let legacy = OperationId("legacy-keyless-rows".into());
+        store
+            .prepare(
+                PreparedOperation {
+                    id: legacy.clone(),
+                    table_id: schema.table_id,
+                    kind: OperationKind::Rebuild,
+                    base_snapshot_id: Some(snapshot.snapshot_id()),
+                    last_lsn: PgLsn(10),
+                    schema_version: schema.version,
+                    artifacts: Vec::new(),
+                    payload: Vec::new(),
+                },
+                [IndexDelta {
+                    key: PrimaryKey(b"legacy".to_vec()),
+                    expected: None,
+                    replacement: Some(RowLocation {
+                        data_file_id: FileId("memory://legacy.parquet".into()),
+                        row_position: 0,
+                        data_sequence_number: snapshot.sequence_number(),
+                        spec_id: 0,
+                        partition: Vec::new(),
+                        source_commit_lsn: PgLsn(10),
+                        row_version: 1,
+                        row_fingerprint: [0; 16],
+                    }),
+                }],
+            )
+            .unwrap();
+        store
+            .mark_committed(&legacy, snapshot.snapshot_id(), snapshot.sequence_number())
+            .unwrap();
+        store.apply_committed(&legacy).unwrap();
+        store.forget_applied(&legacy).unwrap();
+        assert!(!store.index_is_empty(&schema.table_id).unwrap());
+        let next = transaction(
+            &mut journal,
+            20,
+            vec![schema.table_id],
+            vec![
+                mutation(
+                    1,
+                    MutationKind::Insert {
+                        row: row(8, "next"),
+                    },
+                ),
+                mutation(
+                    1,
+                    MutationKind::Insert {
+                        row: row(8, "next"),
+                    },
+                ),
+            ],
         );
+        let epoch = Epoch::new(
+            next.source_id.clone(),
+            schema.table_id,
+            std::slice::from_ref(&next),
+        )
+        .unwrap();
+        let collapsed =
+            collapse_epoch(&store, &journal, &head, &schema, &epoch, &[next], limits()).unwrap();
+        assert!(store.index_is_empty(&schema.table_id).unwrap());
+        publisher.publish(&head, &schema, collapsed).await.unwrap();
+        let head = catalog.load_table(table.identifier()).await.unwrap();
+        let mut rows = scan(&head, &schema).await.unwrap();
+        rows.sort_by_key(|row| matches!(row[1], Value::String(ref value) if value == "identical"));
+        assert_eq!(rows.len(), 302);
+        assert_eq!(rows[..2], [row(8, "next"), row(8, "next")]);
+        assert!(store.index_is_empty(&schema.table_id).unwrap());
         assert_eq!(
             store
                 .table_state(&schema.table_id)
                 .unwrap()
                 .materialized_lsn,
-            PgLsn(10)
+            PgLsn(20)
         );
     }
 }

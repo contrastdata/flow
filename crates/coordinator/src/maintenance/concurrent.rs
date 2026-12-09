@@ -305,7 +305,7 @@ impl TableMaintenance {
         let Some(snapshot) = table.metadata().current_snapshot_id() else {
             return Ok(None);
         };
-        let inventory = self.inventory(&table, schema.table_id).await?;
+        let inventory = self.inventory(&table, schema).await?;
         let mut policy = self.conversion_policy(
             &table,
             schema.table_id,
@@ -477,11 +477,17 @@ impl TableMaintenance {
                         && indexed.materialized_lsn >= build_indexed.materialized_lsn,
                     ReplanRequired
                 );
-                let counts = files
-                    .iter()
-                    .cloned()
-                    .zip(index.file_live_row_counts(&files)?)
-                    .collect::<BTreeMap<_, _>>();
+                // Keyless inputs have no index entries, nor any left by an
+                // earlier release that the next epoch has yet to clear.
+                let counts = if worker_schema.has_row_index() {
+                    files
+                        .iter()
+                        .cloned()
+                        .zip(index.file_live_row_counts(&files)?)
+                        .collect::<BTreeMap<_, _>>()
+                } else {
+                    files.iter().cloned().map(|file| (file, 0)).collect()
+                };
                 let catch_up_started = Instant::now();
                 let output = super::worker_runtime()?.block_on(flow_compactor::catch_up(
                     &worker_table,

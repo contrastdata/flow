@@ -152,7 +152,7 @@ impl TableMaintenance {
                 .await;
         }
         let repair_input = if let Some(cursor) = &cursor {
-            let inventory = self.inventory(&table, table_id).await?;
+            let inventory = self.inventory(&table, schema).await?;
             match self
                 .policy
                 .for_table(table.metadata().format_version(), &inventory.files)
@@ -518,7 +518,7 @@ impl TableMaintenance {
         view: SnapshotView,
     ) -> Result<Option<i64>> {
         let table_id = schema.table_id;
-        let inventory = self.inventory(table, table_id).await?;
+        let inventory = self.inventory(table, schema).await?;
         // The full-size threshold scales with the table; see `Policy::for_table`.
         let table_policy = self
             .policy

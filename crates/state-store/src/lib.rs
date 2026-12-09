@@ -520,6 +520,44 @@ impl StateStore {
             .is_none())
     }
 
+    /// Remove every row record of `table`: forward and reverse entries,
+    /// live-row counts, lazy remaps and its data-file ordinals. Indexes from
+    /// before keyless tables stopped being indexed still hold rows for them
+    /// that nothing reads. The table must have no unfinished operation, whose
+    /// staged records could name those ordinals. Returns whether any record
+    /// existed.
+    pub fn clear_table_rows(&self, table: &TableId) -> Result<bool> {
+        let _guard = self.lock()?;
+        if let Some(operation) = self.table_state(table)?.pending_operation {
+            return Err(Error::InvalidState(format!(
+                "cannot clear rows under unfinished operation {}",
+                operation.0
+            )));
+        }
+        let prefix = table.0.to_be_bytes().to_vec();
+        let mut present = self.has_file_ordinals(*table);
+        for family in [PK, REVERSE, FILE_COUNTS, REMAPS] {
+            if present {
+                break;
+            }
+            present = self
+                .scan(family, prefix.clone())
+                .next()
+                .transpose()?
+                .is_some();
+        }
+        if !present {
+            return Ok(false);
+        }
+        let mut batch = StateBatch::default();
+        for family in [PK, REVERSE, FILE_COUNTS, REMAPS, REMAP_CHUNKS] {
+            self.delete_prefix(&mut batch, family, &prefix);
+        }
+        self.release_table_files(&mut batch, *table);
+        self.write(batch)?;
+        Ok(true)
+    }
+
     pub fn batch_rows(&self) -> usize {
         self.0.batch_rows
     }

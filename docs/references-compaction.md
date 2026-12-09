@@ -89,11 +89,10 @@ missing rows, and changed values pause publication: inserts and deletes outside
 `replace` block only that table, which requires a resync unless they are rolled
 back within `limits.external_mutation_grace_secs`; the rest stop the connection.
 
-Keyless append-only tables use a disk-backed multiset join ordered by canonical
-fingerprint and physical location. Equal rows are matched deterministically to
-their original synthetic identities; duplicates are neither collapsed nor
-invented. This reuses the same prepared index transition and recovery fence as
-keyed reconciliation.
+Keyless append-only tables have no row-index entries. Flow never deletes their
+rows, so an external rewrite is accepted when neither snapshot has deletes and
+the removed and added data files hold the same number of rows; any other change
+blocks the table like a keyed logical mutation. Values are not compared.
 
 Service data filenames carry `flow-l0-`, `flow-l1-`, or `flow-l2-` hints.
 These survive snapshot expiration and index rebuilding; file size alone does

@@ -17,6 +17,11 @@ This will be the initial public release, `0.1.0`.
 
 From earlier development builds of `main`:
 
+- Row indexes from earlier builds hold entries for keyless tables. Each such
+  table's next epoch, or a checkpoint catch-up, removes them; no rebuild is
+  needed. An earlier build expects those entries when it compacts or
+  reconciles a keyless table, so after a downgrade delete the row index and
+  let that build rebuild it.
 - The binary, container entrypoint and license bundle are renamed from
   `embrasure-flow` to `contrast-flow`, and the daemon connects to PostgreSQL
   with `application_name = 'contrast-flow'`. The container image keeps
@@ -330,6 +335,12 @@ From earlier development builds of `main`:
 
 **Performance**
 
+- Keyless (`append_only = true`, no primary key) tables keep no row-index
+  entries. Their epochs no longer fold through the collapse map or stage index
+  deltas: publication streams the inserts from the journal into Parquet, and
+  compaction rewrites their files without per-row mappings. External rewrites
+  of these tables are accepted from manifest record counts instead of a
+  row-by-row comparison. Tables with a primary key are unchanged.
 - `[compaction] delete_layout` defaults to `"per_target"`: format v2 tables
   keep one delete file per full-size data file, with deletes on L0 and small
   files in pooled ranges, instead of shared files. On a 2M-row update-heavy
