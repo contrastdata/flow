@@ -115,7 +115,7 @@ async fn run_service(
     // Bootstrap, legacy identity adoption and index rebuild still need all tables.
     let isolated_start =
         opened.is_ok() && boot.copied && boot.layout > 0 && !boot.target_uuids.is_empty();
-    let tables = if isolated_start {
+    let mut tables = if isolated_start {
         BTreeMap::new()
     } else {
         crate::retry::startup("target tables", || tables(catalog.as_ref(), &boot)).await?
@@ -170,14 +170,32 @@ async fn run_service(
                 .is_some_and(flow_state_store::Error::requires_index_rebuild) =>
         {
             tracing::warn!(%error, "rebuilding the row index from durable control and Iceberg");
+            // A table removed while stopped is recorded until it retires
+            // below, and may hold an unfinished operation: index it too.
+            let mut schemas = boot.schemas.clone();
+            for table in &removed {
+                let (namespace, name) = &table.target;
+                let id = crate::services::target(namespace, name)?;
+                let target = crate::retry::startup("target tables", || async {
+                    Ok(catalog.load_table(&id).await?)
+                })
+                .await?;
+                ensure!(
+                    target.metadata().uuid() == table.uuid,
+                    crate::exit::resync("removed table's target was replaced")
+                );
+                tables.insert(table.schema.table_id, target);
+                schemas.push(table.schema.clone());
+            }
             let mut attempt = 0u32;
             loop {
                 match crate::generation::rebuild(
                     &config,
                     control.clone(),
                     catalog.clone(),
-                    &boot.schemas,
+                    &schemas,
                     &tables,
+                    &boot.retired,
                 )
                 .await
                 {
@@ -205,17 +223,27 @@ async fn run_service(
             crate::bootstrap::resume(&config, store.clone(), catalog.clone(), &mut boot).await;
         crate::lifecycle::record_publication_changed(&config, resumed)?;
     }
-    retire_removed(&config, &store, catalog.clone(), &mut boot, removed).await?;
-    if boot.schemas.len() < config.tables.len() {
-        let recorded = boot.schemas.len();
-        crate::bootstrap::register_additions(
-            &config,
-            &store,
-            catalog.as_ref(),
-            &mut boot,
-            recorded,
+    // Added tables are checked before any removed one retires, so a change
+    // that cannot apply leaves the recorded tables as they were.
+    let additions = if boot.schemas.len() < config.tables.len() {
+        let removing: Vec<_> = removed.iter().map(|table| table.schema.table_id).collect();
+        Some(
+            crate::bootstrap::validate_additions(
+                &config,
+                catalog.as_ref(),
+                &boot,
+                boot.schemas.len(),
+                &removing,
+            )
+            .await?,
         )
-        .await?;
+    } else {
+        None
+    };
+    retire_removed(&config, &store, catalog.clone(), &mut boot, removed).await?;
+    if let Some(additions) = additions {
+        crate::bootstrap::record_additions(&config, &store, catalog.as_ref(), &mut boot, additions)
+            .await?;
     }
     // Added tables publish nothing until their base is copied beside capture.
     let copying = crate::bootstrap::pending_copies(&store, &boot)?;
@@ -504,6 +532,8 @@ struct Registration {
     boot: crate::bootstrap::Bootstrap,
     config: Config,
     error: Option<anyhow::Error>,
+    /// Tables the same reload removes, once its added tables are recorded.
+    removed: Vec<TableId>,
 }
 
 /// Each table's target and its durable identity, by table.
@@ -1293,6 +1323,7 @@ impl PublishRuntime {
                         for id in removed {
                             copies.finished(id);
                         }
+                        observation.set_copying(copies.pending.iter().copied());
                         copies.copy(&work.config, &boot, &added)?;
                     }
                 }
@@ -1318,35 +1349,39 @@ impl PublishRuntime {
                         }
                     };
                     let removed: Vec<_> = removed.into_iter().filter(|id| !removing.contains_key(id)).collect();
-                    if !removed.is_empty() {
-                        let revision = capture_tables.borrow().revision + 1;
-                        for id in &removed {
-                            removing.insert(*id, revision);
-                            tracing::info!(event = "table_removing", table_id = id.0,
-                                "table removed from the configuration; capture stops and its unpublished changes settle");
-                        }
-                        send_capture_tables(&capture_tables, revision, &work.config, &boot, &removing);
-                    }
                     if added.is_empty() && removed.is_empty() {
                         tracing::info!(event = "table_reload_unchanged", "table reload has no table changes");
                     }
-                    if !added.is_empty() {
+                    if added.is_empty() {
+                        if !removed.is_empty() {
+                            let revision = capture_tables.borrow().revision + 1;
+                            for id in removed {
+                                removing.insert(id, revision);
+                                tracing::info!(event = "table_removing", table_id = id.0,
+                                    "table removed from the configuration; capture stops and its unpublished changes settle");
+                            }
+                            send_capture_tables(&capture_tables, revision, &work.config, &boot, &removing);
+                        }
+                    } else {
+                        // Removals wait for the added tables: a reload that
+                        // cannot add them leaves the running tables unchanged.
                         let mut next = (*work.config).clone();
                         next.tables.extend(added);
                         let (mut next_boot, store, catalog) = (boot.clone(), store.clone(), work.catalog.clone());
                         registration = Some(tokio::spawn(async move {
                             let recorded = next_boot.schemas.len();
                             let result = crate::bootstrap::register_additions(&next, &store, catalog.as_ref(), &mut next_boot, recorded).await;
-                            Registration { boot: next_boot, config: next, error: result.err() }
+                            Registration { boot: next_boot, config: next, error: result.err(), removed }
                         }));
                     }
                 }
                 registered = async { registration.as_mut().expect("registration").await }, if registration.is_some() => {
                     registration = None;
-                    let Registration { boot: next_boot, config: mut next, error } = registered?;
+                    let Registration { boot: next_boot, config: mut next, error, mut removed } = registered?;
                     if let Some(error) = error {
                         tracing::error!(event = "table_reload_refused", error = %format!("{error:#}"),
-                            "tables could not be added; tables recorded before the failure are copied");
+                            "tables could not be added; tables recorded before the failure are copied and none is removed");
+                        removed.clear();
                     }
                     // Tables the registration recorded before any failure.
                     next.tables.truncate(next_boot.schemas.len());
@@ -1356,15 +1391,31 @@ impl PublishRuntime {
                         for (schema, table) in boot.schemas.iter().zip(&next.tables).skip(boot.schemas.len() - added.len()) {
                             schemas.insert(schema.table_id, schema.clone());
                             profiles.insert(schema.table_id, table.priority);
+                            work.maintenance.add_table(
+                                schema.table_id,
+                                table.sketch_selection(&next.statistics, schema)?.map(Arc::new),
+                                table.partition_convert == crate::config::PartitionConvert::Background,
+                            );
                         }
+                        // The applied-operation scan is bounded by the table count.
+                        applied = AppliedOperations::new(schemas.len().max(1));
                         work.config = Arc::new(next);
                         work.configured = Arc::new(boot.schemas.iter().enumerate().map(|(index, schema)| (schema.table_id, index)).collect());
                         work.targets = Arc::new(table_targets(&boot)?);
                         copies.exclude(added.iter().copied());
                         observation.table_sources(&work.config, &boot.schemas);
                         observation.set_copying(copies.pending.iter().copied());
+                    }
+                    if !added.is_empty() || !removed.is_empty() {
                         let revision = capture_tables.borrow().revision + 1;
-                        awaiting_capture.push((revision, added));
+                        for id in removed {
+                            removing.insert(id, revision);
+                            tracing::info!(event = "table_removing", table_id = id.0,
+                                "table removed from the configuration; capture stops and its unpublished changes settle");
+                        }
+                        if !added.is_empty() {
+                            awaiting_capture.push((revision, added));
+                        }
                         send_capture_tables(&capture_tables, revision, &work.config, &boot, &removing);
                     }
                 }

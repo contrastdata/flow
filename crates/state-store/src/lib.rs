@@ -1362,6 +1362,24 @@ impl StateStore {
         self.write(batch)
     }
 
+    /// Record `state` for a table this offline generation does not index: one
+    /// retired from its source, whose rows nothing reads again. Activating a
+    /// rebuilt generation requires the state of every durable table.
+    pub fn carry_table_state(&self, table: &TableId, state: &TableState) -> Result<()> {
+        let _guard = self.lock()?;
+        if self.0.control.is_some()
+            || state.pending_operation.is_some()
+            || self.table_state(table)?.pending_operation.is_some()
+        {
+            return Err(Error::InvalidState(
+                "only an offline generation carries the state of a table without an unfinished operation".into(),
+            ));
+        }
+        let mut batch = StateBatch::default();
+        self.put(&mut batch, TABLES, table.0.to_be_bytes(), state)?;
+        self.write(batch)
+    }
+
     /// Remove a completed operation after the caller durably records table
     /// completion in the source ledger. Public data files and row indices stay
     /// untouched; replay is subsequently fenced by the materialized watermark.

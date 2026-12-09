@@ -167,9 +167,12 @@ reconnects on the same slot with the new table set while other tables keep
 publishing.
 
 A reload applies only `[[tables]]` changes. One that changes another setting,
-changes a kept table's settings, repeats a target, or fails validation is
-refused (`table_reload_refused`) and the running tables are unchanged; fix
-the file and signal again, or restart to apply other settings.
+changes a kept table's settings, repeats a target, names a table that cannot
+be added, or fails validation is refused (`table_reload_refused`) and the
+running tables are unchanged; fix the file and signal again, or restart to
+apply other settings. A change that both adds and removes tables is checked
+whole: no table is removed unless every added one can be added. A start with
+such a change stops with the same error and removes nothing.
 
 To add a PostgreSQL table:
 
@@ -216,7 +219,9 @@ next start. Removing a configured table from the publication before it is
 retired blocks that table (`publication_changed`).
 
 A removed table cannot be added back to the same source, since its row index
-still describes the old target; resynchronize to bring it back.
+still describes the old target; resynchronize to bring it back. For the same
+reason a table cannot move to another target: a change to its `target_table`
+or `target_namespace` is refused and the table is not removed.
 
 ## Planned source maintenance
 

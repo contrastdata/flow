@@ -97,7 +97,8 @@ From earlier development builds of `main`:
   base at the snapshot's cut, and a removed table stops publishing, keeps its
   target's rows and releases the source acknowledgement. Other tables keep
   publishing throughout. A reload that changes anything outside `[[tables]]`
-  or a kept table's settings is refused (`table_reload_refused`). See
+  or a kept table's settings, or names a table that cannot be added, is
+  refused (`table_reload_refused`) and removes no table. See
   [Add or remove tables](docs/operations.md#add-or-remove-tables).
 - Durable heartbeats that advance idle sources' replication slots.
 - A full ingress journal pauses capture until publication drains

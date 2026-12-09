@@ -770,6 +770,24 @@ async fn random_cdc_and_rewrites_keep_rows_index_and_partitions_exact() {
     assert!(partitioned > 0, "no file was partitioned");
 }
 
+/// A table added to a running source converts like one configured at start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_added_while_running_converts_in_the_background() {
+    let mut f = Fixture::new(FormatVersion::V2, None).await;
+    let maintenance = f.maintenance(policy());
+    f.insert(0..40, "a").await;
+    f.insert(40..80, "b").await;
+    assert!(f.compact(&maintenance).await);
+    f.partition_by(&[("id", Transform::Bucket(4))]).await;
+    let target = f.head.metadata().default_partition_spec_id();
+    assert!(!f.compact(&maintenance).await);
+
+    maintenance.add_table(f.schema.table_id, None, true);
+    assert!(f.compact(&maintenance).await);
+    let files = f.audit().await;
+    assert!(files.iter().all(|file| file.spec_id == target));
+}
+
 /// Old-spec files stay put unless rewritten for another reason; a table
 /// converting in the background rewrites them into its spec within budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

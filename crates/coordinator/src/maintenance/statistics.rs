@@ -68,7 +68,8 @@ impl Default for StatisticsPolicy {
 #[derive(Debug, Default)]
 pub(crate) struct TableStatistics {
     pub(crate) policy: StatisticsPolicy,
-    pub(crate) selections: HashMap<TableId, Arc<SketchSelection>>,
+    /// Tables added while running join it.
+    selections: std::sync::RwLock<HashMap<TableId, Arc<SketchSelection>>>,
     state: std::sync::Mutex<HashMap<TableId, SketchState>>,
 }
 
@@ -79,9 +80,25 @@ impl TableStatistics {
     ) -> Self {
         Self {
             policy,
-            selections,
+            selections: selections.into(),
             state: Default::default(),
         }
+    }
+
+    /// The columns `table_id` sketches, if any.
+    fn selection(&self, table_id: TableId) -> Option<Arc<SketchSelection>> {
+        self.selections
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&table_id)
+            .cloned()
+    }
+
+    pub(crate) fn select(&self, table_id: TableId, selection: Arc<SketchSelection>) {
+        self.selections
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(table_id, selection);
     }
 }
 
@@ -244,7 +261,7 @@ impl TableMaintenance {
 
     /// The columns `table_id`'s rewrites sketch, if any.
     pub(crate) fn sketch_selection(&self, table_id: TableId) -> Option<Arc<SketchSelection>> {
-        self.statistics.selections.get(&table_id).cloned()
+        self.statistics.selection(table_id)
     }
 
     /// Whether a statistics visit is due: the table sketches columns, and
@@ -252,7 +269,7 @@ impl TableMaintenance {
     /// (the refresh interval after a publication, the retry interval
     /// otherwise).
     pub fn statistics_due(&self, table_id: TableId) -> bool {
-        if !self.statistics.selections.contains_key(&table_id) {
+        if self.statistics.selection(table_id).is_none() {
             return false;
         }
         let state = self
@@ -609,7 +626,7 @@ impl TableMaintenance {
     /// does not remove the only snapshot readers find them on. The blobs
     /// keep the snapshot they were computed from. Returns whether it moved.
     pub async fn reanchor_statistics(&self, table: &Table, table_id: TableId) -> Result<bool> {
-        if !self.statistics.selections.contains_key(&table_id) {
+        if self.statistics.selection(table_id).is_none() {
             return Ok(false);
         }
         let metadata = table.metadata();

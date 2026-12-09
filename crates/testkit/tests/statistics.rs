@@ -353,6 +353,46 @@ async fn compaction_outputs_publish_the_tables_distinct_counts() {
     assert!(estimates[&2] >= fixture.distinct_values() as f64);
 }
 
+/// A table added to a running source is sketched like one configured at start.
+#[tokio::test]
+async fn a_table_added_while_running_publishes_statistics() {
+    let mut fixture = Fixture::new().await;
+    let maintenance = fixture
+        .maintenance(false)
+        .with_statistics(statistics(), HashMap::new());
+    let table = fixture.schema.table_id;
+    for batch in 0..4 {
+        fixture
+            .insert(batch * 100..(batch + 1) * 100, |id| format!("v{id}"))
+            .await;
+    }
+    fixture.compact(&maintenance).await;
+    assert!(!maintenance.statistics_due(table));
+    assert!(
+        fixture
+            .live_data_files()
+            .await
+            .iter()
+            .all(|file| !std::path::Path::new(&sketch_path(file)).exists())
+    );
+
+    maintenance.add_table(table, Some(fixture.selection()), false);
+    assert!(maintenance.statistics_due(table));
+    for batch in 4..8 {
+        fixture
+            .insert(batch * 100..(batch + 1) * 100, |id| format!("v{id}"))
+            .await;
+    }
+    fixture.compact(&maintenance).await;
+    assert!(
+        fixture
+            .live_data_files()
+            .await
+            .iter()
+            .any(|file| std::path::Path::new(&sketch_path(file)).exists())
+    );
+}
+
 #[tokio::test]
 async fn files_without_sketches_are_backfilled_in_bounded_visits() {
     let mut fixture = Fixture::new().await;
