@@ -9,7 +9,9 @@
 //!
 //! Each epoch folds a fixed number of mutations from 100-row source
 //! transactions: 70% updates, 20% inserts and 10% deletes over uniformly
-//! chosen live keys, as in `tests/production/benchmark.py`. Settings are read
+//! chosen live keys, as in `tests/production/benchmark.py`. With
+//! `INGEST_BENCH_APPEND_ONLY=1` the table is keyless and every mutation is an
+//! insert. Settings are read
 //! from `INGEST_BENCH_*` variables (see [`Settings`]); `INGEST_BENCH_OUTPUT`
 //! names a JSON file for the per-epoch samples. The final Iceberg rows and every
 //! indexed key are checked against the generator, so a change that breaks
@@ -61,6 +63,8 @@ struct Settings {
     /// current epoch commits and applies, as the daemon's prefold does with
     /// whatever has arrived by then; zero collapses every epoch cold.
     prefold_percent: usize,
+    /// A keyless append-only table that only receives inserts.
+    append_only: bool,
 }
 
 fn env(name: &str, default: usize) -> usize {
@@ -87,12 +91,14 @@ impl Settings {
             batch_bytes: env("BATCH_BYTES", 8 << 20),
             seed: env("SEED", 20_260_905) as u64,
             prefold_percent: env("PREFOLD_PERCENT", 0),
+            append_only: env("APPEND_ONLY", 0) != 0,
         }
     }
 }
 
-/// The benchmark table of `tests/production/benchmark.py`.
-fn schema(table: u32) -> TableSchema {
+/// The benchmark table of `tests/production/benchmark.py`, or its keyless
+/// append-only variant.
+fn schema(table: u32, append_only: bool) -> TableSchema {
     let column = |field_id, name: &str, data_type| Column {
         field_id,
         name: name.into(),
@@ -107,8 +113,8 @@ fn schema(table: u32) -> TableSchema {
             column(2, "version", ColumnType::Int64),
             column(3, "payload", ColumnType::String),
         ],
-        primary_key: vec![0],
-        append_only: false,
+        primary_key: if append_only { vec![] } else { vec![0] },
+        append_only,
     }
 }
 
@@ -136,9 +142,9 @@ struct Model {
     rng: u64,
 }
 impl Model {
-    fn new(table: u32, keys: usize, seed: u64) -> Self {
+    fn new(table: u32, keys: usize, seed: u64, append_only: bool) -> Self {
         Self {
-            schema: schema(table),
+            schema: schema(table, append_only),
             live: (1..=keys as i64).collect(),
             versions: (1..=keys as i64).map(|id| (id, 0)).collect(),
             next_id: keys as i64 + 1,
@@ -153,9 +159,12 @@ impl Model {
         (self.rng % bound as u64) as usize
     }
 
-    /// One source transaction: 70% updates, 20% inserts and 10% deletes.
+    /// One source transaction: 70% updates, 20% inserts and 10% deletes, or
+    /// only inserts for an append-only table.
     fn transaction(&mut self, rows: usize, row_bytes: usize) -> Vec<Mutation> {
+        let append_only = self.schema.append_only;
         let kinds = (0..rows).map(|index| match index * 10 / rows {
+            _ if append_only => 1,
             0..=6 => 0,
             7 | 8 => 1,
             _ => 2,
@@ -428,7 +437,12 @@ impl Bench {
         let mut lanes = Vec::new();
         let mut seeds = Vec::new();
         for table in 1..=settings.tables as u32 {
-            let mut model = Model::new(table, settings.initial_keys, settings.seed);
+            let mut model = Model::new(
+                table,
+                settings.initial_keys,
+                settings.seed,
+                settings.append_only,
+            );
             let head = catalog
                 .create_table(
                     &NamespaceIdent::new("test".into()),
@@ -682,30 +696,33 @@ impl Bench {
             schema.table_id.0
         );
 
-        let keys: Vec<_> = expected.iter().map(|(id, _)| lane.model.key(*id)).collect();
-        for chunk in keys.chunks(4096) {
-            let found = self.store.lookup_many(&schema.table_id, chunk).unwrap();
-            assert!(
-                found.iter().all(Option::is_some),
-                "an indexed key is missing"
+        // A keyless table's rows are not looked up by key.
+        if !schema.primary_key.is_empty() {
+            let keys: Vec<_> = expected.iter().map(|(id, _)| lane.model.key(*id)).collect();
+            for chunk in keys.chunks(4096) {
+                let found = self.store.lookup_many(&schema.table_id, chunk).unwrap();
+                assert!(
+                    found.iter().all(Option::is_some),
+                    "an indexed key is missing"
+                );
+            }
+            let view = SnapshotView::current(&lane.head).await.unwrap();
+            let mut indexed = 0usize;
+            for entry in view
+                .live_files
+                .values()
+                .filter(|entry| entry.content_type() == DataContentType::Data)
+            {
+                let file = FileId(flow_iceberg_ext::content_file_id(&entry.data_file));
+                indexed += self.store.file_rows(&schema.table_id, &file).count();
+            }
+            assert_eq!(
+                indexed,
+                expected.len(),
+                "table {} reverse index entries",
+                schema.table_id.0
             );
         }
-        let view = SnapshotView::current(&lane.head).await.unwrap();
-        let mut indexed = 0usize;
-        for entry in view
-            .live_files
-            .values()
-            .filter(|entry| entry.content_type() == DataContentType::Data)
-        {
-            let file = FileId(flow_iceberg_ext::content_file_id(&entry.data_file));
-            indexed += self.store.file_rows(&schema.table_id, &file).count();
-        }
-        assert_eq!(
-            indexed,
-            expected.len(),
-            "table {} reverse index entries",
-            schema.table_id.0
-        );
         let state = self.store.table_state(&schema.table_id).unwrap();
         assert_eq!(
             state.snapshot_id,

@@ -423,46 +423,6 @@ impl StateStore {
         })
     }
 
-    /// Sort a bounded batch of physical rows for an external-rewrite multiset
-    /// join. The physical location disambiguates identical row fingerprints,
-    /// so duplicate values retain their multiplicity and synthetic identities.
-    pub fn put_reconcile_rows(
-        &self,
-        scan: &str,
-        table: &TableId,
-        rows: impl IntoIterator<Item = (PrimaryKey, RowLocation)>,
-    ) -> Result<()> {
-        let _guard = self.lock()?;
-        let mut batch = WriteBatch::default();
-        for (count, (identity, location)) in rows.into_iter().enumerate() {
-            if count >= self.0.batch_rows {
-                return Err(Error::InvalidState(
-                    "reconciliation batch exceeds apply_batch_rows".into(),
-                ));
-            }
-            let mut key = reconcile_prefix(scan, table);
-            key.extend_from_slice(&location.row_fingerprint);
-            append_component(&mut key, location.data_file_id.0.as_bytes());
-            key.extend_from_slice(&location.row_position.to_be_bytes());
-            self.put(&mut batch, SPOOL, key, &(identity, location))?;
-        }
-        self.write_staged(batch)
-    }
-
-    /// Rows ordered by fingerprint and then physical identity. The scratch
-    /// scan must be complete before consumption; it is rebuildable after a crash.
-    pub fn reconcile_rows<'a>(
-        &'a self,
-        scan: &str,
-        table: &TableId,
-    ) -> impl Iterator<Item = Result<(PrimaryKey, RowLocation)>> + use<'a> {
-        self.scan(SPOOL, reconcile_prefix(scan, table))
-            .map(|entry| {
-                let (_, bytes) = entry?;
-                decode(&bytes)
-            })
-    }
-
     /// Used after abort, or after every table has durably published a transaction.
     pub fn discard_transaction(&self, transaction: &str) -> Result<()> {
         let _guard = self.lock()?;
@@ -601,13 +561,6 @@ fn mutation_key(transaction: &str, table: &TableId, key: &PrimaryKey) -> Vec<u8>
 fn delete_prefix(transaction: &str, table: &TableId) -> Vec<u8> {
     let mut result = transaction_prefix(transaction);
     result.push(1);
-    result.extend_from_slice(&table.0.to_be_bytes());
-    result
-}
-
-fn reconcile_prefix(scan: &str, table: &TableId) -> Vec<u8> {
-    let mut result = transaction_prefix(scan);
-    result.push(2);
     result.extend_from_slice(&table.0.to_be_bytes());
     result
 }

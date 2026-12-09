@@ -977,7 +977,7 @@ impl TableWork {
                 transactions.is_empty() && candidate.is_none(),
                 "periodic maintenance contains publication work"
             );
-            let inventory = self.maintenance.inventory(&current, id).await?;
+            let inventory = self.maintenance.inventory(&current, &schema).await?;
             crate::observation::table_inventory(id, &inventory);
             let (_, continuation, _) = self
                 .maintain_metadata(current, id, inventory.manifest_count, MetadataScope::Full)
@@ -1173,7 +1173,7 @@ impl TableWork {
             return Ok(TableOutcome::ProbeComplete);
         }
         let mut current = current;
-        let mut inventory = self.maintenance.inventory(&current, id).await?;
+        let mut inventory = self.maintenance.inventory(&current, &schema).await?;
         crate::observation::table_inventory(id, &inventory);
         if inventory.debt.pressure != flow_compactor::PublicationPressure::Delay {
             return Ok(TableOutcome::ProbeComplete);
@@ -1198,7 +1198,7 @@ impl TableWork {
             // that retire small files and their delete files. The same probe
             // also captures one when that debt remains.
             current = self.catalog.load_table(current.identifier()).await?;
-            inventory = self.maintenance.inventory(&current, id).await?;
+            inventory = self.maintenance.inventory(&current, &schema).await?;
             crate::observation::table_inventory(id, &inventory);
             if inventory.debt.pressure != flow_compactor::PublicationPressure::Delay
                 || !self.has_rewrite_debt(&inventory)
@@ -1246,7 +1246,7 @@ impl TableWork {
         {
             return Ok(TableOutcome::ProbeComplete);
         }
-        let inventory = self.maintenance.inventory(&current, id).await?;
+        let inventory = self.maintenance.inventory(&current, &schema).await?;
         crate::observation::table_inventory(id, &inventory);
         let policy = self.delete_policy(&inventory);
         if policy.data_rewrite_scope == flow_compactor::DataRewriteScope::Disabled
@@ -1357,7 +1357,7 @@ impl TableWork {
         repair_cursor: &mut DeleteRepairCursor,
     ) -> Result<MaintenanceOutcome> {
         let id = schema.table_id;
-        let mut inventory = self.maintenance.inventory(&current, id).await?;
+        let mut inventory = self.maintenance.inventory(&current, schema).await?;
         crate::observation::table_inventory(id, &inventory);
         let mut pressure = inventory.debt.pressure;
         if options.build_active && pressure == flow_compactor::PublicationPressure::Pause {
@@ -1379,7 +1379,7 @@ impl TableWork {
                 {
                     Ok(Some(_)) => {
                         current = self.catalog.load_table(current.identifier()).await?;
-                        inventory = self.maintenance.inventory(&current, id).await?;
+                        inventory = self.maintenance.inventory(&current, schema).await?;
                         crate::observation::table_inventory(id, &inventory);
                         pressure = inventory.debt.pressure;
                     }
@@ -1419,7 +1419,7 @@ impl TableWork {
                 // As in the probe: a data rewrite follows in the same visit
                 // while the debt it pays remains.
                 current = self.catalog.load_table(current.identifier()).await?;
-                inventory = self.maintenance.inventory(&current, id).await?;
+                inventory = self.maintenance.inventory(&current, schema).await?;
                 crate::observation::table_inventory(id, &inventory);
                 pressure = inventory.debt.pressure;
                 if pressure != flow_compactor::PublicationPressure::Healthy
@@ -1465,7 +1465,7 @@ impl TableWork {
                 }
             }
             current = self.catalog.load_table(current.identifier()).await?;
-            inventory = self.maintenance.inventory(&current, id).await?;
+            inventory = self.maintenance.inventory(&current, schema).await?;
             crate::observation::table_inventory(id, &inventory);
             pressure = inventory.debt.pressure;
             if pressure != flow_compactor::PublicationPressure::Pause {

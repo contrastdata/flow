@@ -154,8 +154,8 @@ By default (`[compaction] lazy_index_remap = true`) data rewrites of keyed
 tables, background builds and strict rewrites under hard publication pressure
 alike, commit one remap per input file instead of one index delta per moved
 row. A rewrite then holds the table fence for O(files) index work instead of
-O(rows). Keyless tables and external rewrite reconciliation keep per-row
-deltas, and delete-file rewrites move no rows. With the flag off, rewrites
+O(rows). External rewrite reconciliation keeps per-row deltas; keyless tables,
+which have no row entries, and delete-file rewrites move none. With the flag off, rewrites
 commit per-row deltas again; remaps already committed keep being translated
 and cleaned up.
 

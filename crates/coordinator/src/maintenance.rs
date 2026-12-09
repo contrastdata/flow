@@ -26,7 +26,7 @@ use flow_iceberg_ext::{
     ArtifactPlan, CommitBase, ManifestCache, OPERATION_ID_KEY, SnapshotView, write_artifact_plan,
 };
 use flow_materializer::{WriterConfig, iceberg_schema};
-use flow_model::{FileId, OperationId, PgLsn, PrimaryKey, RowLocation, TableId, TableSchema};
+use flow_model::{FileId, OperationId, PgLsn, RowLocation, TableId, TableSchema};
 use flow_state_store::{IndexDelta, OperationKind, OperationPhase, PreparedOperation, StateStore};
 use iceberg::spec::DataContentType;
 use iceberg::{Catalog, table::Table};
@@ -417,7 +417,8 @@ impl TableMaintenance {
         Ok(self)
     }
 
-    pub async fn inventory(&self, table: &Table, table_id: TableId) -> Result<Inventory> {
+    pub async fn inventory(&self, table: &Table, schema: &TableSchema) -> Result<Inventory> {
+        let table_id = schema.table_id;
         let view = SnapshotView::current_with_cache(table, &self.cache).await?;
         ensure!(
             view.live_files
@@ -469,24 +470,27 @@ impl TableMaintenance {
                 partition: flow_iceberg_ext::partition_key(file.partition()),
             });
         }
-        let paths = files.iter().map(|file| file.id.clone()).collect::<Vec<_>>();
-        let store = self.store.clone();
-        let snapshot = table.metadata().current_snapshot_id();
-        let live_counts =
-            blocking(
-                move || match store.file_live_row_counts(&table_id, snapshot, &paths) {
-                    Ok(counts) => Ok(counts),
-                    Err(flow_state_store::Error::SnapshotMismatch { .. }) => {
-                        Err(ReplanRequired.into())
-                    }
-                    Err(error) => Err(error.into()),
-                },
-            )
-            .await?;
-        for (file, live_rows) in files.iter_mut().zip(live_counts) {
-            file.deleted_rows = file.row_count.checked_sub(live_rows).ok_or_else(|| {
-                anyhow::anyhow!("indexed live rows exceed physical rows in {}", file.id.0)
-            })?;
+        // Keyless rows are never deleted: every physical row is live.
+        if schema.has_row_index() {
+            let paths = files.iter().map(|file| file.id.clone()).collect::<Vec<_>>();
+            let store = self.store.clone();
+            let snapshot = table.metadata().current_snapshot_id();
+            let live_counts =
+                blocking(
+                    move || match store.file_live_row_counts(&table_id, snapshot, &paths) {
+                        Ok(counts) => Ok(counts),
+                        Err(flow_state_store::Error::SnapshotMismatch { .. }) => {
+                            Err(ReplanRequired.into())
+                        }
+                        Err(error) => Err(error.into()),
+                    },
+                )
+                .await?;
+            for (file, live_rows) in files.iter_mut().zip(live_counts) {
+                file.deleted_rows = file.row_count.checked_sub(live_rows).ok_or_else(|| {
+                    anyhow::anyhow!("indexed live rows exceed physical rows in {}", file.id.0)
+                })?;
+            }
         }
         let positions = files
             .iter()
@@ -587,7 +591,7 @@ impl TableMaintenance {
         let Some(snapshot) = table.metadata().current_snapshot_id() else {
             return Ok(None);
         };
-        let inventory = self.inventory(&table, table_id).await?;
+        let inventory = self.inventory(&table, schema).await?;
         let policy = self.conversion_policy(
             &table,
             table_id,
@@ -1210,6 +1214,18 @@ impl TableMaintenance {
                 }
                 _ => {}
             }
+            // Keyless tables have no index entries to move. Their rows are
+            // never deleted, so a rewrite keeps them all exactly when neither
+            // side has deletes and the data files' record counts agree.
+            let verify_rows = schema.has_row_index();
+            if !verify_rows && classification != Classification::MetadataOnly {
+                keyless_rewrite_keeps_rows(&before, &after, &change).map_err(|detail| {
+                    ExternalMutation {
+                        snapshot_id: id,
+                        detail,
+                    }
+                })?;
+            }
             let operation_id = OperationId(format!("reconcile-{}-{id}", head.metadata().uuid()));
             let recovery = ReconcileRecovery {
                 table_uuid: head.metadata().uuid(),
@@ -1226,10 +1242,12 @@ impl TableMaintenance {
                 artifacts: Vec::new(),
                 payload: serde_json::to_vec(&recovery)?,
             };
-            if matches!(
-                classification,
-                Classification::VerifyDeleteRewrite | Classification::ReconcileDataRewrite
-            ) {
+            if verify_rows
+                && matches!(
+                    classification,
+                    Classification::VerifyDeleteRewrite | Classification::ReconcileDataRewrite
+                )
+            {
                 let survivors: BTreeSet<_> =
                     before_data.intersection(&after_data).cloned().collect();
                 let old_scan = format!("{}-before", operation_id.0);
@@ -1279,11 +1297,7 @@ impl TableMaintenance {
                 })
                 .await??;
             }
-            if classification == Classification::ReconcileDataRewrite {
-                ensure!(
-                    !schema.primary_key.is_empty() || schema.append_only,
-                    "mutable table reconciliation requires a primary key"
-                );
+            if verify_rows && classification == Classification::ReconcileDataRewrite {
                 let scan_table = head.clone();
                 let scan_schema = schema.clone();
                 let view = after.clone();
@@ -1334,7 +1348,6 @@ impl TableMaintenance {
             let store = self.store.clone();
             let scratch = scratch.clone();
             let sequence = target.sequence_number();
-            let keyless = schema.primary_key.is_empty();
             let reconciliation_kind = match classification {
                 Classification::MetadataOnly => "metadata-only",
                 Classification::VerifyDeleteRewrite => "delete-rewrite",
@@ -1342,7 +1355,7 @@ impl TableMaintenance {
                 Classification::ServiceOperation | Classification::Pause(_) => unreachable!(),
             };
             blocking(move || {
-                if classification == Classification::ReconcileDataRewrite {
+                if verify_rows && classification == Classification::ReconcileDataRewrite {
                     let rows = scratch.prepared_deltas(&operation_id)?.map(|delta| {
                         delta.and_then(|delta| {
                             let location = delta.replacement.ok_or_else(|| {
@@ -1353,24 +1366,6 @@ impl TableMaintenance {
                             Ok((delta.key, location))
                         })
                     });
-                    let old_scan = format!("{}-keyless-before", operation_id.0);
-                    let new_scan = format!("{}-keyless-after", operation_id.0);
-                    type ScannedRows<'a> = Box<
-                        dyn Iterator<Item = flow_state_store::Result<(PrimaryKey, RowLocation)>>
-                            + 'a,
-                    >;
-                    let rows: ScannedRows<'_> = if keyless {
-                        Box::new(flow_catalog_watch::match_append_only_rows(
-                            &store,
-                            &scratch,
-                            (&old_scan, &new_scan),
-                            operation.table_id,
-                            &change.removed_data,
-                            rows,
-                        )?)
-                    } else {
-                        Box::new(rows)
-                    };
                     flow_catalog_watch::reconcile_rewrite(
                         &store,
                         operation,
@@ -1380,10 +1375,6 @@ impl TableMaintenance {
                         &change.added_data,
                         rows,
                     )?;
-                    if keyless {
-                        scratch.discard_transaction(&old_scan)?;
-                        scratch.discard_transaction(&new_scan)?;
-                    }
                     scratch.discard_uncommitted(&operation_id)?;
                     scratch.discard_transaction(&operation_id.0)?;
                 } else {
@@ -1440,10 +1431,11 @@ impl TableMaintenance {
             "index rebuild requires position-delete state"
         );
         let id = OperationId(format!("rebuild-{}", uuid::Uuid::new_v4()));
+        // A keyless table has no row entries; only its table state is rebuilt.
         let files = view
             .live_files
             .values()
-            .filter(|entry| entry.content_type() == DataContentType::Data)
+            .filter(|entry| schema.has_row_index() && entry.content_type() == DataContentType::Data)
             .map(|entry| FileId(flow_iceberg_ext::content_file_id(&entry.data_file)))
             .collect();
         let worker_table = head.clone();
@@ -1558,6 +1550,37 @@ fn schema_transition_is_supported(
     nullable_extension(before, after) && nullable_extension(after, metadata.current_schema())
 }
 
+/// Whether a keyless table's external rewrite kept every row, judged from
+/// manifest metadata: no deletes before or after, and the removed and added
+/// data files hold the same number of rows.
+fn keyless_rewrite_keeps_rows(
+    before: &SnapshotView,
+    after: &SnapshotView,
+    change: &flow_catalog_watch::SnapshotChange,
+) -> std::result::Result<(), &'static str> {
+    if before
+        .live_files
+        .values()
+        .chain(after.live_files.values())
+        .any(|entry| entry.content_type() != DataContentType::Data)
+    {
+        return Err("deletes on a keyless table");
+    }
+    let rows = |view: &SnapshotView, files: &BTreeSet<FileId>| {
+        files
+            .iter()
+            .map(|file| view.live_files[&file.0].data_file.record_count())
+            .try_fold(0u64, u64::checked_add)
+    };
+    match (
+        rows(before, &change.removed_data),
+        rows(after, &change.added_data),
+    ) {
+        (Some(removed), Some(added)) if removed == added => Ok(()),
+        _ => Err("rewrite changed the row count of a keyless table"),
+    }
+}
+
 fn index_rows(
     schema: &TableSchema,
     batch: &flow_compactor::LiveBatch,
@@ -1571,19 +1594,8 @@ fn index_rows(
         .iter()
         .zip(&batch.positions)
         .map(|(row, &position)| {
-            let key = if schema.primary_key.is_empty() {
-                ensure!(schema.append_only, "mutable table requires a primary key");
-                // This namespace cannot overlap ingestion's ASCII epoch identifiers.
-                let mut bytes = vec![0xff, b'R'];
-                bytes.extend_from_slice(&(batch.file_id.0.len() as u64).to_be_bytes());
-                bytes.extend_from_slice(batch.file_id.0.as_bytes());
-                bytes.extend_from_slice(&position.to_be_bytes());
-                PrimaryKey(bytes)
-            } else {
-                schema.encode_key(row)?
-            };
             Ok(IndexDelta {
-                key,
+                key: schema.encode_key(row)?,
                 expected: None,
                 replacement: Some(RowLocation {
                     data_file_id: batch.file_id.clone(),

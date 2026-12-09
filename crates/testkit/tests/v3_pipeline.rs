@@ -1064,10 +1064,7 @@ async fn sparse_vectors_in_shared_puffin_do_not_pause_healthy_tables() {
         WriterConfig::default(),
     )
     .unwrap();
-    let inventory = maintenance
-        .inventory(&f.head, f.schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance.inventory(&f.head, &f.schema).await.unwrap();
     assert_eq!(inventory.files.len(), 2);
     assert!(inventory.files.iter().all(|file| file.level == Level::L2
         && file.deleted_rows == 1
@@ -1699,10 +1696,7 @@ async fn default_delete_debt_retires_sparse_vectors_on_a_mostly_live_base() {
             .is_some()
     );
     f.refresh().await;
-    let inventory = maintenance
-        .inventory(&f.head, f.schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance.inventory(&f.head, &f.schema).await.unwrap();
     assert_eq!(inventory.files.len(), 1);
     assert_ne!(inventory.files[0].level, Level::L0);
     assert_eq!(inventory.debt.pressure, PublicationPressure::Healthy);
@@ -1720,10 +1714,7 @@ async fn default_delete_debt_retires_sparse_vectors_on_a_mostly_live_base() {
         f.publish(100 + epoch * 10, changes).await;
         assert_vectors_well_formed(&SnapshotView::current(&f.head).await.unwrap());
         f.assert_rows(expected.values().cloned().collect()).await;
-        let inventory = maintenance
-            .inventory(&f.head, f.schema.table_id)
-            .await
-            .unwrap();
+        let inventory = maintenance.inventory(&f.head, &f.schema).await.unwrap();
         assert_eq!(inventory.format_version, FormatVersion::V3);
         assert!(inventory.debt.max_delete_files <= 1);
         assert_ne!(inventory.debt.pressure, PublicationPressure::Healthy);
@@ -1746,10 +1737,7 @@ async fn default_delete_debt_retires_sparse_vectors_on_a_mostly_live_base() {
                 .all(|entry| entry.content_type() == DataContentType::Data),
             "epoch {epoch}: maintenance retires every sparse vector"
         );
-        let inventory = maintenance
-            .inventory(&f.head, f.schema.table_id)
-            .await
-            .unwrap();
+        let inventory = maintenance.inventory(&f.head, &f.schema).await.unwrap();
         assert_eq!(inventory.debt.pressure, PublicationPressure::Healthy);
         f.assert_rows(expected.values().cloned().collect()).await;
         assert_index_exact(&f).await;

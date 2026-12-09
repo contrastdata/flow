@@ -170,11 +170,9 @@ Full index rebuild scans ordinary Parquet and applies standard position deletes
 into a fresh RocksDB store, then verifies the catalog head before making the
 replacement ready. The caller supplies the source watermark from its durable
 ledger and installs the replacement before resuming writes. Keyless append-only
-rows receive unique physical identities; external data-rewrite reconciliation
-matches their row multisets on disk. Duplicate values retain their multiplicity,
-and each matched row keeps its original synthetic identity, source LSN, and
-logical version. A changed duplicate count is a logical mutation even when the
-total row count is unchanged.
+tables have no row entries, so a rebuild only records their head; an external
+data rewrite of one is accepted when neither snapshot has deletes and the row
+counts of its removed and added files agree.
 
 `RewriteManifestsAction` follows the standard
 [manifest-entry rules](https://iceberg.apache.org/spec/#manifests) and Java's

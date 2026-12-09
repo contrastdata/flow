@@ -682,6 +682,29 @@ impl StateStore {
         Ok(())
     }
 
+    /// Whether `table` names any data file. The caller holds the row lock.
+    pub(crate) fn has_file_ordinals(&self, table: TableId) -> bool {
+        self.0.files.read().by_path.contains_key(&table)
+    }
+
+    /// Release every data-file ordinal of `table` and its sweep markers. The
+    /// caller holds the row lock and removes every record that names them in
+    /// the same batch.
+    pub(crate) fn release_table_files(&self, batch: &mut StateBatch, table: TableId) {
+        let cf = self.0.db.cf_handle(FILES).expect("opened column family");
+        for marker in [BY_PATH, BY_ORDINAL, RELEASED] {
+            let prefix = table_marker_prefix(marker, &table);
+            let end = prefix_end(&prefix).expect("bounded dictionary prefix");
+            batch.delete_range_cf(&cf, &prefix, &end);
+        }
+        if let Some(paths) = self.0.files.read().by_path.get(&table) {
+            batch
+                .files
+                .released
+                .extend(paths.values().map(|ordinal| (table, *ordinal)));
+        }
+    }
+
     /// Publish a written batch's dictionary changes, or fence the store if
     /// the write failed: its entries may be durable despite the error.
     pub(crate) fn settle_file_changes(&self, changes: FileChanges, written: bool) {
@@ -789,6 +812,51 @@ mod tests {
             .get_cf(&cf, path_key(&table, file))
             .unwrap()
             .map(|bytes| decode_ordinal(&bytes).unwrap())
+    }
+
+    #[test]
+    fn clearing_a_table_drops_its_rows_and_ordinals_and_keeps_other_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let (a, b) = (long("a"), long("b"));
+        let other = TableId(5);
+        let store = StateStore::open(directory.path(), StateStoreOptions::default()).unwrap();
+        commit(
+            &store,
+            TABLE,
+            "a",
+            (0..3)
+                .map(|value| insert(value, location(&a, value.into(), 1)))
+                .collect(),
+        );
+        commit(&store, other, "b", vec![insert(1, location(&b, 0, 1))]);
+        let state = store.table_state(&TABLE).unwrap();
+        let fenced = operation(&store, TABLE, "fenced");
+        let fenced_id = fenced.id.clone();
+        store.begin_prepare(fenced).unwrap();
+        assert!(store.clear_table_rows(&TABLE).is_err());
+        store.discard_uncommitted(&fenced_id).unwrap();
+
+        assert!(store.clear_table_rows(&TABLE).unwrap());
+        assert!(store.index_is_empty(&TABLE).unwrap());
+        assert!(rows(&store, TABLE, &a).is_empty());
+        assert_eq!(store.cached_ordinal(TABLE, &a), None);
+        assert_eq!(durable_ordinal(&store, TABLE, &a), None);
+        assert_eq!(store.table_state(&TABLE).unwrap(), state);
+        assert!(!store.clear_table_rows(&TABLE).unwrap());
+        assert_eq!(
+            store.lookup(&other, &key(1)).unwrap(),
+            Some(location(&b, 0, 1))
+        );
+        drop(store);
+
+        let store = StateStore::open(directory.path(), StateStoreOptions::default()).unwrap();
+        assert!(store.index_is_empty(&TABLE).unwrap());
+        assert_eq!(store.cached_ordinal(TABLE, &a), None);
+        assert!(store.cached_ordinal(other, &b).is_some());
+        store.validate_storage().unwrap();
+        // The table indexes rows again with fresh ordinals.
+        commit(&store, TABLE, "again", vec![insert(9, location(&a, 0, 2))]);
+        assert_eq!(rows(&store, TABLE, &a), vec![(0, key(9))]);
     }
 
     #[test]

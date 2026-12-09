@@ -137,7 +137,7 @@ async fn coordinator_compaction_and_full_rebuild_preserve_the_published_rows_and
     let maintenance = maintain(index.clone());
     assert_eq!(
         maintenance
-            .inventory(&initial.table, schema.table_id)
+            .inventory(&initial.table, &schema)
             .await
             .unwrap()
             .manifest_count,
@@ -212,7 +212,7 @@ async fn coordinator_compaction_and_full_rebuild_preserve_the_published_rows_and
     );
     assert_eq!(
         maintenance
-            .inventory(&committed.table, schema.table_id)
+            .inventory(&committed.table, &schema)
             .await
             .unwrap()
             .manifest_count,
@@ -233,7 +233,7 @@ async fn coordinator_compaction_and_full_rebuild_preserve_the_published_rows_and
     let merged = catalog.load_table(table.identifier()).await.unwrap();
     assert_eq!(
         maintenance
-            .inventory(&merged, schema.table_id)
+            .inventory(&merged, &schema)
             .await
             .unwrap()
             .manifest_count,
@@ -355,10 +355,7 @@ async fn coordinator_compaction_and_full_rebuild_preserve_the_published_rows_and
     );
     let expired = catalog.load_table(table.identifier()).await.unwrap();
     assert!(expired.metadata().snapshot_by_id(snapshot).is_none());
-    let inventory = maintenance
-        .inventory(&expired, schema.table_id)
-        .await
-        .unwrap();
+    let inventory = maintenance.inventory(&expired, &schema).await.unwrap();
     assert_eq!(inventory.files.len(), 1);
     assert_eq!(inventory.files[0].level, flow_compactor::Level::L1);
     assert_eq!(inventory.debt.l0_files, 0);
@@ -519,9 +516,9 @@ async fn metadata_rewrite(
 }
 
 #[tokio::test]
-async fn keyless_external_rewrites_preserve_duplicates_and_identity_across_restart() {
+async fn keyless_rewrites_reconcile_and_compact_without_row_index_entries() {
+    use flow_coordinator::ExternalMutation;
     use flow_iceberg_ext::{RewriteFilesAction, SnapshotView};
-    use flow_model::PrimaryKey;
     let temp = TempDir::new().unwrap();
     let open = |name: &str| {
         StateStore::open(
@@ -574,22 +571,55 @@ async fn keyless_external_rewrites_preserve_duplicates_and_identity_across_resta
         )
         .await
         .unwrap();
+    let write = |head: iceberg::table::Table, name: String, values: Vec<i64>| {
+        let schema = schema.clone();
+        async move {
+            let mut writer = DataWriter::new(
+                head.file_io().clone(),
+                head.metadata().location(),
+                &OperationId(name),
+                schema,
+                0,
+                WriterConfig::default(),
+            )
+            .unwrap();
+            writer
+                .write(
+                    &values
+                        .into_iter()
+                        .map(|value| vec![Value::Int64(value)])
+                        .collect::<Vec<_>>(),
+                    PgLsn(10),
+                )
+                .await
+                .unwrap();
+            writer.close().await.unwrap()
+        }
+    };
+    let rewrite = |head: iceberg::table::Table, name: String, output| {
+        let catalog = catalog.clone();
+        async move {
+            let view = SnapshotView::current(&head).await.unwrap();
+            RewriteFilesAction::new(&head, name)
+                .with_operation_id_key("external.compaction-id")
+                .unwrap()
+                .remove_data_files(view.live_files.keys().cloned())
+                .add_data_files(output)
+                .commit(catalog.as_ref(), &head)
+                .await
+                .unwrap()
+                .table
+        }
+    };
     let rows: Vec<Row> = [1, 1, 2, 2, 2, 3]
         .into_iter()
         .map(|value| vec![Value::Int64(value)])
         .collect();
-    let mut writer = DataWriter::new(
-        table.file_io().clone(),
-        table.metadata().location(),
-        &OperationId("flow-l1-initial-keyless".into()),
-        schema.clone(),
-        0,
-        WriterConfig::default(),
-    )
-    .unwrap();
-    let locations = writer.write(&rows, PgLsn(10)).await.unwrap().locations;
+    // Two initial files, so native compaction has small files to merge.
+    let mut files = write(table.clone(), "flow-l1-initial-a".into(), vec![1, 1, 2]).await;
+    files.extend(write(table.clone(), "flow-l1-initial-b".into(), vec![2, 2, 3]).await);
     let initial = RowDeltaAction::new(&table, "initial")
-        .add_data_files(writer.close().await.unwrap())
+        .add_data_files(files)
         .commit(catalog.as_ref(), &table)
         .await
         .unwrap();
@@ -606,68 +636,29 @@ async fn keyless_external_rewrites_preserve_duplicates_and_identity_across_resta
                 artifacts: Vec::new(),
                 payload: Vec::new(),
             },
-            locations
-                .into_iter()
-                .enumerate()
-                .map(|(ordinal, mut location)| {
-                    location.source_commit_lsn = PgLsn(ordinal as u64 + 1);
-                    location.row_version = ordinal as u64;
-                    IndexDelta {
-                        key: PrimaryKey(vec![ordinal as u8]),
-                        expected: None,
-                        replacement: Some(location),
-                    }
-                }),
+            [],
         )
         .unwrap();
     index
         .mark_committed(&operation, initial.snapshot_id, initial.sequence_number)
         .unwrap();
     index.apply_committed(&operation).unwrap();
-    let identities: Vec<_> = (0..rows.len())
-        .map(|ordinal| {
-            let key = PrimaryKey(vec![ordinal as u8]);
-            let location = index.lookup(&schema.table_id, &key).unwrap().unwrap();
-            (key, location)
-        })
-        .collect();
     let mut head = initial.table;
     for attempt in 0..2 {
-        // Change file boundaries and reverse physical order without changing the
-        // row multiset. The duplicate values cross the two-row staging boundary.
+        // Change file boundaries and physical order. Only the record counts
+        // are compared: the index holds nothing to move.
         let mut output = Vec::new();
         for (part, values) in [3, 2, 1, 2, 1, 2].chunks(3).enumerate() {
-            let mut writer = DataWriter::new(
-                head.file_io().clone(),
-                head.metadata().location(),
-                &OperationId(format!("external-{attempt}-{part}")),
-                schema.clone(),
-                0,
-                WriterConfig::default(),
-            )
-            .unwrap();
-            writer
-                .write(
-                    &values
-                        .iter()
-                        .map(|value| vec![Value::Int64(*value)])
-                        .collect::<Vec<_>>(),
-                    PgLsn(0),
+            output.extend(
+                write(
+                    head.clone(),
+                    format!("external-{attempt}-{part}"),
+                    values.to_vec(),
                 )
-                .await
-                .unwrap();
-            output.extend(writer.close().await.unwrap());
+                .await,
+            );
         }
-        let view = SnapshotView::current(&head).await.unwrap();
-        head = RewriteFilesAction::new(&head, format!("external-{attempt}"))
-            .with_operation_id_key("external.compaction-id")
-            .unwrap()
-            .remove_data_files(view.live_files.keys().cloned())
-            .add_data_files(output)
-            .commit(catalog.as_ref(), &head)
-            .await
-            .unwrap()
-            .table;
+        head = rewrite(head, format!("external-{attempt}"), output).await;
         let maintenance = TableMaintenance::new(
             index.clone(),
             catalog.clone(),
@@ -679,13 +670,10 @@ async fn keyless_external_rewrites_preserve_duplicates_and_identity_across_resta
             .reconcile(&head, &schema, open(&format!("scratch-{attempt}")))
             .await
             .unwrap();
-        for (key, original) in &identities {
-            let current = index.lookup(&schema.table_id, key).unwrap().unwrap();
-            assert_eq!(current.row_fingerprint, original.row_fingerprint);
-            assert_eq!(current.source_commit_lsn, original.source_commit_lsn);
-            assert_eq!(current.row_version, original.row_version);
-            assert_ne!(current.data_file_id, original.data_file_id);
-        }
+        let state = index.table_state(&schema.table_id).unwrap();
+        assert_eq!(state.snapshot_id, head.metadata().current_snapshot_id());
+        assert!(state.pending_operation.is_none());
+        assert!(index.index_is_empty(&schema.table_id).unwrap());
     }
     let maintenance = TableMaintenance::new(
         index.clone(),
@@ -714,12 +702,7 @@ async fn keyless_external_rewrites_preserve_duplicates_and_identity_across_resta
         index.table_state(&schema.table_id).unwrap().snapshot_id,
         head.metadata().current_snapshot_id()
     );
-    for (key, original) in &identities {
-        let current = index.lookup(&schema.table_id, key).unwrap().unwrap();
-        assert_eq!(current.row_fingerprint, original.row_fingerprint);
-        assert_eq!(current.source_commit_lsn, original.source_commit_lsn);
-        assert_eq!(current.row_version, original.row_version);
-    }
+    assert!(index.index_is_empty(&schema.table_id).unwrap());
     let mut actual = Vec::new();
     let mut batches = head.scan().build().unwrap().to_arrow().await.unwrap();
     while let Some(batch) = batches.try_next().await.unwrap() {
@@ -731,34 +714,10 @@ async fn keyless_external_rewrites_preserve_duplicates_and_identity_across_resta
     });
     assert_eq!(actual, rows);
 
-    // Equal total row counts do not suffice: changing duplicate multiplicities
-    // is a logical mutation, even when the external writer labels it Replace.
-    let mut writer = DataWriter::new(
-        head.file_io().clone(),
-        head.metadata().location(),
-        &OperationId("external-changed-multiset".into()),
-        schema.clone(),
-        0,
-        WriterConfig::default(),
-    )
-    .unwrap();
-    writer
-        .write(
-            &[1, 1, 1, 2, 2, 3].map(|value| vec![Value::Int64(value)]),
-            PgLsn(0),
-        )
-        .await
-        .unwrap();
-    let view = SnapshotView::current(&head).await.unwrap();
-    let changed = RewriteFilesAction::new(&head, "external-changed")
-        .with_operation_id_key("external.compaction-id")
-        .unwrap()
-        .remove_data_files(view.live_files.keys().cloned())
-        .add_data_files(writer.close().await.unwrap())
-        .commit(catalog.as_ref(), &head)
-        .await
-        .unwrap()
-        .table;
+    // A rewrite that loses rows is a logical mutation, even when the external
+    // writer labels it Replace. It blocks the table before any index change.
+    let output = write(head.clone(), "external-lost-rows".into(), vec![1, 2, 3]).await;
+    let changed = rewrite(head.clone(), "external-changed".into(), output).await;
     let maintenance = TableMaintenance::new(
         index.clone(),
         catalog,
@@ -766,31 +725,27 @@ async fn keyless_external_rewrites_preserve_duplicates_and_identity_across_resta
         WriterConfig::default(),
     )
     .unwrap();
-    assert!(
-        maintenance
-            .reconcile(&changed, &schema, open("changed-scratch"))
-            .await
-            .is_err()
+    let error = maintenance
+        .reconcile(&changed, &schema, open("changed-scratch"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        Some(
+            error
+                .downcast_ref::<ExternalMutation>()
+                .expect("typed external mutation")
+                .snapshot_id
+        ),
+        changed.metadata().current_snapshot_id()
     );
     let state = index.table_state(&schema.table_id).unwrap();
     assert_eq!(state.snapshot_id, head.metadata().current_snapshot_id());
-    assert!(state.pending_operation.is_some());
-    for (key, original) in identities {
-        assert_eq!(
-            index
-                .lookup(&schema.table_id, &key)
-                .unwrap()
-                .unwrap()
-                .row_fingerprint,
-            original.row_fingerprint
-        );
-    }
+    assert!(state.pending_operation.is_none());
 }
 
 #[tokio::test]
 async fn external_row_changes_block_reconciliation_without_touching_the_index() {
     use flow_coordinator::ExternalMutation;
-    use flow_model::PrimaryKey;
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
     let temp = TempDir::new().unwrap();
     let index = StateStore::open(temp.path().join("index"), StateStoreOptions::default()).unwrap();
@@ -854,7 +809,7 @@ async fn external_row_changes_block_reconciliation_without_touching_the_index() 
             (writer.close().await.unwrap(), locations)
         }
     };
-    let (files, locations) = write("flow-initial", table.clone(), vec![1, 2]).await;
+    let (files, _) = write("flow-initial", table.clone(), vec![1, 2]).await;
     let initial = RowDeltaAction::new(&table, "initial")
         .add_data_files(files)
         .commit(catalog.as_ref(), &table)
@@ -873,14 +828,7 @@ async fn external_row_changes_block_reconciliation_without_touching_the_index() 
                 artifacts: Vec::new(),
                 payload: Vec::new(),
             },
-            locations
-                .into_iter()
-                .enumerate()
-                .map(|(ordinal, location)| IndexDelta {
-                    key: PrimaryKey(vec![ordinal as u8]),
-                    expected: None,
-                    replacement: Some(location),
-                }),
+            [],
         )
         .unwrap();
     index
