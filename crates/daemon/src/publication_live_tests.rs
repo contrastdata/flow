@@ -1400,7 +1400,11 @@ async fn measure_added_table_copy_beside_capture() {
                     let copying = copied_at.is_none();
                     samples.push((started.elapsed().as_secs_f64(), lag, copying));
                     // `rows` with the harness's seed row.
-                    if copied_at.is_none() && published_rows(&name, "items").await as i64 == rows {
+                    // The target exists once the status reports the registered table.
+                    if copied_at.is_none()
+                        && reports(&config, "items")
+                        && published_rows(&name, "items").await as i64 == rows
+                    {
                         copied_at = Some(started.elapsed());
                     }
                     if copied_at.is_some_and(|at| started.elapsed() > at + Duration::from_secs(10)) {
