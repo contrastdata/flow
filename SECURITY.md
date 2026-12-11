@@ -20,9 +20,9 @@ unless you prefer otherwise.
 
 ## Supported versions
 
-Flow is in beta. Security fixes are made on `main` and released in the next
-patch release of the latest minor version. Older minor versions do not receive
-fixes; see [upgrading](docs/upgrading.md).
+Security fixes are made on `main` and released in the next patch release of
+the latest minor version. Older minor versions do not receive fixes; see
+[upgrading](docs/upgrading.md).
 
 ## Scope
 

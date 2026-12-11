@@ -8,8 +8,8 @@ each, and how to upgrade.
 
 ## Compatibility policy
 
-Flow follows [Semantic Versioning](https://semver.org/). While it is in beta
-(0.x):
+Flow follows [Semantic Versioning](https://semver.org/). Before 1.0 (0.x
+releases):
 
 - **Patch releases** (`0.y.z` to `0.y.z+1`) run against an existing
   `state_dir`, configuration and Iceberg tables without changes. They may add
