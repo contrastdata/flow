@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-"
           sudo apt-get install -y clang libclang-dev cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (master); the toolchain input selects Rust
         with:
           toolchain: '1.97.1'
           components: rustfmt,clippy
@@ -34,7 +34,7 @@ jobs:
       - run: cargo test --locked --workspace --all-targets
         env:
           FLOW_V3_EXPORT: ${{ runner.temp }}/flow-v3-reader
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Independent Iceberg v3 reader
         run: uv run tests/local/v3_reader.py "$RUNNER_TEMP/flow-v3-reader"
       - name: Python fixture regressions
@@ -61,7 +61,7 @@ jobs:
         run: |
           sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-"
           sudo apt-get install -y clang libclang-dev cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (master); the toolchain input selects Rust
         with:
           toolchain: '1.97.1'
           components: clippy
@@ -94,7 +94,7 @@ jobs:
         run: |
           sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-"
           sudo apt-get install -y clang libclang-dev cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (master); the toolchain input selects Rust
         with:
           toolchain: '1.94.0'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

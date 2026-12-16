@@ -25,7 +25,7 @@ jobs:
         run: |
           sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-"
           sudo apt-get install -y clang libclang-dev cmake pkg-config libssl-dev
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (master); the toolchain input selects Rust
         with:
           toolchain: '1.97.1'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -152,7 +152,7 @@ jobs:
         if: matrix.suite == 'readers' || matrix.suite == 'v3'
         # Deleting takes about 100 seconds, so run it beside service setup; the reader steps wait for the marker.
         run: setsid nohup bash -c 'sudo rm -rf /usr/local/lib/android /usr/share/dotnet; touch "$1"' _ "$RUNNER_TEMP/disk-reserved" > /dev/null 2>&1 &
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Verify stock reader extensions from an empty cache
         run: uv run tests/local/duckdb_extensions.py
       - name: Select free ports that survive service restarts
@@ -461,7 +461,7 @@ jobs:
           path: ${{ runner.temp }}/minio-images
       - name: Load MinIO fixture images
         run: docker load -i "$RUNNER_TEMP/minio-images/minio-images.tar"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Select free service ports
         run: |
           python3 - <<'PYPORTS'
