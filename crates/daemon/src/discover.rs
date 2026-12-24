@@ -5,6 +5,7 @@ use crate::config::{ColumnSelection, Config, Table};
 use anyhow::Result;
 use flow_model::{Column, ColumnType};
 use flow_pg_source::{TypeRegistry, fetch_relation, tokio_postgres::Client};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 pub(crate) async fn discover(
@@ -15,14 +16,11 @@ pub(crate) async fn discover(
 ) -> Result<()> {
     let sql = crate::source::connect(config, false).await?;
     let names = match (requested.is_empty(), schema) {
-        (false, _) => requested
-            .iter()
-            .map(|name| split_name(name))
-            .collect::<Result<Vec<_>>>()?,
+        (false, _) => requested_tables(requested)?,
         (true, Some(schema)) => schema_tables(&sql, schema).await?,
         (true, None) => publication_tables(&sql, &config.source.publication).await?,
     };
-    let configured: std::collections::HashSet<_> = config
+    let configured: HashSet<_> = config
         .tables
         .iter()
         .map(|table| (table.source_namespace.clone(), table.source_table.clone()))
@@ -45,6 +43,18 @@ pub(crate) async fn discover(
     print!("{output}");
     eprintln!("discovered {discovered} tables");
     Ok(())
+}
+
+fn requested_tables(requested: &[String]) -> Result<Vec<(String, String)>> {
+    let mut seen = HashSet::new();
+    let mut tables = Vec::new();
+    for name in requested {
+        let table = split_name(name)?;
+        if seen.insert(table.clone()) {
+            tables.push(table);
+        }
+    }
+    Ok(tables)
 }
 
 fn split_name(name: &str) -> Result<(String, String)> {
@@ -301,6 +311,27 @@ mod tests {
         assert_eq!(parsed.source_table, table.source_table);
         assert!(parsed.column_selection == ColumnSelection::Explicit);
         assert!(!parsed.append_only);
+    }
+
+    #[test]
+    fn requested_tables_deduplicate_normalized_names_in_input_order() {
+        let names = [
+            "orders",
+            "public.orders",
+            "sales.orders",
+            "public.users",
+            "users",
+            "orders",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            requested_tables(&names).unwrap(),
+            vec![
+                ("public".into(), "orders".into()),
+                ("sales".into(), "orders".into()),
+                ("public".into(), "users".into()),
+            ]
+        );
     }
 
     #[test]

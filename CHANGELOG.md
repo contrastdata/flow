@@ -11,6 +11,11 @@ The first release is `0.1.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- `contrast-flow discover` emits one configuration block per requested source
+  table, including when a table is listed by both its bare and `public.`-qualified name.
+
 ## [0.1.0] - 2026-12-08
 
 Initial public release.
