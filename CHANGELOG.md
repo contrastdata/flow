@@ -11,6 +11,14 @@ The first release is `0.1.0`.
 
 ## [Unreleased]
 
+### Security
+
+- `thrift` 0.24.0. The non-strict binary protocol path did not enforce
+  `max_string_size` on the message name, so a crafted length could force a
+  large allocation ([CVE-2026-58389](https://nvd.nist.gov/vuln/detail/CVE-2026-58389)).
+  Parquet 58 still requires `thrift ^0.23`, so Flow vendors Parquet 58.4.1
+  with that requirement raised; see `vendor/parquet/LOCAL_CHANGES.md`.
+
 ## [0.1.0] - 2026-12-08
 
 Initial public release.
