@@ -11,6 +11,9 @@ modifications described in vendor/iceberg/LOCAL_CHANGES.md,
 vendor/iceberg-catalog-rest/LOCAL_CHANGES.md and
 vendor/iceberg-storage-opendal/LOCAL_CHANGES.md.
 
+This product includes Apache Parquet Rust 58.4.1, with local modifications
+described in vendor/parquet/LOCAL_CHANGES.md.
+
 This product includes tokio-postgres from rust-postgres, Copyright (c) 2016
 Steven Fackler, licensed under the MIT or Apache-2.0 license, with local
 modifications described in vendor/tokio-postgres/LOCAL_CHANGES.md.

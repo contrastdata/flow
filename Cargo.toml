@@ -1,12 +1,13 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["vendor/iceberg", "vendor/iceberg-catalog-rest", "vendor/iceberg-storage-opendal", "vendor/tokio-postgres"]
+exclude = ["vendor/iceberg", "vendor/iceberg-catalog-rest", "vendor/iceberg-storage-opendal", "vendor/tokio-postgres", "vendor/parquet"]
 resolver = "2"
 
 [patch.crates-io]
 iceberg = { path = "vendor/iceberg" }
 iceberg-catalog-rest = { path = "vendor/iceberg-catalog-rest" }
 iceberg-storage-opendal = { path = "vendor/iceberg-storage-opendal" }
+parquet = { path = "vendor/parquet" }
 
 [patch."https://github.com/iambriccardo/rust-postgres"]
 tokio-postgres = { path = "vendor/tokio-postgres" }
